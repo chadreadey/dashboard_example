@@ -105,7 +105,8 @@ _LOB_SYNONYMS = {
 
 _BUSINESS_TYPE = [
     (_words(r"new\s+business"), "new"),
-    (_words(r"renewal\s+(?:business|premium)"), "renewal"),
+    # "renewal premium": only "renewal" is taken, so "premium" stays to name the metric
+    (_words(r"renewal\s+business|renewal(?=\s+premium)"), "renewal"),
 ]
 _YEAR = r"(20\d\d)"
 # group 1: a named year ("vs 2025"); comparison is only last year, any other year is a period conflict

@@ -558,3 +558,41 @@ def test_renewals_period_options_show_the_dates_used():
     q4 = next(o for o in result.options if o.startswith("Q4"))
     assert "Oct 12" in q4 and "Dec 31" in q4
     assert "Oct 11" not in q4
+
+
+# --- new and renewal business named together: both, never one -----------------------
+
+
+@pytest.mark.parametrize(
+    "question, metric",
+    [
+        ("new and renewal revenue", "revenue"),
+        ("renewal and new revenue", "revenue"),
+        ("renewal revenue vs new revenue", "revenue"),
+        ("premium from new and renewal", "premium"),
+        ("revenue from renewals and new business", "revenue"),
+        ("new and renewal business this year", "premium"),
+    ],
+)
+def test_new_and_renewal_together_group_by_business_type(question, metric):
+    result = r(question)
+    assert isinstance(result, Read), result
+    assert result.spec.metric == metric
+    assert "business_type" not in result.spec.filters
+    assert result.spec.group_by == "business_type"
+
+
+def test_new_and_renewal_with_another_breakdown_asks():
+    result = r("new and renewal revenue by region")
+    assert isinstance(result, Clarify), result
+    assert result.message == "New business, renewal business, or both?"
+    assert result.options == ["new", "renewal", "both"]
+    assert result.field == "business_type"
+
+
+@pytest.mark.parametrize("question", ["renewal premium", "how much renewal premium this year"])
+def test_renewal_premium_is_premium_for_renewal_business(question):
+    result = r(question)
+    assert isinstance(result, Read), result
+    assert result.spec.metric == "premium"
+    assert result.spec.filters == {"business_type": "renewal"}

@@ -108,6 +108,9 @@ _PIPELINE_WORDING = _words(r"open|pipeline|not yet bound|sitting")
 # when a revenue or premium word is there and nothing looks forward ("due", "expiring", ...).
 _RENEWAL_WORD = _words(r"renewals?")
 _FORWARD_RENEWAL = _words(r"due|up for renewal|expir\w*|coming up|upcoming|next")
+# A bare "new" next to "renewal(s)" names both kinds of business: show both, never one.
+_NEW = _words(r"new(?!\s+(?:york|zealand|jersey|mexico|south\s+wales|hampshire))")
+BOTH_BUSINESS = "New business, renewal business, or both?"
 _RENEWAL_METRICS = [(p, metric) for p, metric in _INTENTS if metric in ("revenue", "premium")]
 
 # "Net premium" (after reinsurance/commission) isn't in the data; never read it as revenue.
@@ -241,6 +244,29 @@ def _followup(previous: QuerySpec, e: Extracted, as_of: pd.Timestamp) -> QuerySp
     )
 
 
+def _business_types(e: Extracted, choices: dict[str, str]) -> Extracted | Clarify:
+    """Read new/renewal business: "renewal revenue" filters to renewals; "new and renewal revenue"
+    shows each (grouped by business type), or asks when the question already has another breakdown."""
+    bt = e.filters.get("business_type")
+    new = bool(_NEW.search(e.text)) or bt == "new"
+    renewal = bool(_RENEWAL_WORD.search(e.text)) or bt == "renewal"
+    if not (new and renewal) or _FORWARD_RENEWAL.search(e.text):
+        return _renewal_business(e)
+    text = _NEW.sub(" ", _RENEWAL_WORD.sub(" ", e.text))
+    if bt is not None:  # extract() took "new business" / "renewal business": keep "business" for the metric
+        text += " business"
+    filters = {k: v for k, v in e.filters.items() if k != "business_type"}
+    e = replace(e, filters=filters, text=text)
+    choice = choices.get("business_type")
+    if choice in ("new", "renewal"):
+        e.filters["business_type"] = choice
+    elif choice is None:
+        if e.group_by not in (None, "business_type"):
+            return Clarify(BOTH_BUSINESS, ["new", "renewal", "both"], "business_type")
+        e.group_by = "business_type"
+    return e  # "both" with another breakdown: no filter, that breakdown
+
+
 def _renewal_business(e: Extracted) -> Extracted:
     """Read "renewal(s)" next to a revenue or premium intent as business_type=renewal."""
     text = e.text
@@ -273,8 +299,8 @@ def _apply_choices(e: Extracted, choices: dict[str, str]) -> Extracted | None:
     the extraction itself found ambiguous, else None (the choice can't be applied safely)."""
     e = replace(e, filters=dict(e.filters), conflicts=dict(e.conflicts))
     for fld, option in choices.items():
-        if fld == "metric":
-            continue  # applied in read(), where metrics are matched
+        if fld in ("metric", "business_type"):
+            continue  # applied in read() / _business_types(), where they are matched
         if fld == "client_name" and option in e.client_candidates:
             e.filters["client_name"], e.client_candidates = option, []
         elif fld == "period" and "period" in e.conflicts and option in e.period_options:
@@ -302,7 +328,14 @@ def read(
 ) -> Result:
     """`choices` answers earlier clarifying questions about this question (field -> chosen value)."""
     choices = choices or {}
-    e = _forward_period_labels(_renewal_business(extract(question, vocab, as_of)), as_of)
+    e = extract(question, vocab, as_of)
+    both_business: Clarify | None = None
+    business = _business_types(e, choices)
+    if isinstance(business, Clarify):
+        both_business = business  # asked after the declines and other clarifying questions
+    else:
+        e = business
+    e = _forward_period_labels(e, as_of)
     if choices:
         chosen = _apply_choices(e, choices)
         if chosen is None:
@@ -316,6 +349,8 @@ def read(
         return Unknown(e, "lookup")  # "which broker handles X": a lookup, not a number
     if clarify := _clarify(e):
         return clarify
+    if both_business is not None:
+        return both_business
 
     net_premium = bool(_NET_PREMIUM.search(e.text))
     if net_premium and "metric" not in choices:

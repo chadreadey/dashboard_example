@@ -410,3 +410,31 @@ def test_option_labels_are_readable():
     assert option_label("region", "LATAM") == "LATAM"
     for metric in METRICS:
         assert "_" not in option_label("metric", metric)
+
+
+@pytest.mark.parametrize(
+    "option, filters", [("new", {"business_type": "new"}), ("renewal", {"business_type": "renewal"}), ("both", {})]
+)
+def test_choose_business_type(option, filters):
+    s = session()
+    q = "new and renewal revenue by region"
+    _clarified(q, "business_type", s)
+    done = choose(q, "business_type", option, s)
+    assert done.kind == "answer"
+    assert done.spec.metric == "revenue"
+    assert done.spec.filters == filters
+    assert done.spec.group_by == "region"
+
+
+def test_renewal_premium_answers_without_the_model():
+    s = session("plan_vs_actual")  # what the model guessed before; it must not be asked
+    resp = respond("renewal premium", s)
+    assert resp.kind == "answer"
+    assert s.calls == []
+    assert resp.spec.filters == {"business_type": "renewal"}
+
+
+def test_new_and_renewal_revenue_shows_both_lines():
+    resp = respond("new and renewal revenue", session())
+    assert resp.kind == "answer"
+    assert set(resp.answer.table.index) == {"new", "renewal"}
