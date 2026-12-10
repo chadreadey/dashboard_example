@@ -354,7 +354,7 @@ def test_bind_rate_may_be_a_percentage():
 @pytest.mark.parametrize(
     "question, options",
     [
-        ("revenue from renewals", ["renewals_due", "revenue"]),
+        ("revenue of renewals due this quarter", ["renewals_due", "revenue"]),
         ("revenue in pipeline", ["pipeline", "revenue"]),
         ("premium in pipeline", ["pipeline", "premium"]),
     ],
@@ -503,3 +503,58 @@ def test_plural_which_field_still_groups(question, group_by):
     result = r(question)
     assert isinstance(result, Read)
     assert result.spec.group_by == group_by
+
+
+# --- "renewal(s)" with a revenue or premium intent is a filter, not renewals due -----
+
+
+@pytest.mark.parametrize(
+    "question, metric",
+    [
+        ("revenue from renewals", "revenue"),
+        ("renewal revenue", "revenue"),
+        ("premium from renewals this year", "premium"),
+        ("how much revenue did renewals bring in this year", "revenue"),
+    ],
+)
+def test_renewal_with_revenue_or_premium_is_a_business_type_filter(question, metric):
+    result = r(question)
+    assert isinstance(result, Read), result
+    assert result.spec.metric == metric
+    assert result.spec.filters == {"business_type": "renewal"}
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["renewals due this quarter", "what's up for renewal before year end"],
+)
+def test_forward_renewal_wording_stays_renewals_due(question):
+    result = r(question)
+    assert isinstance(result, Read), result
+    assert result.spec.metric == "renewals_due"
+    assert "business_type" not in result.spec.filters
+
+
+def test_forward_renewal_wording_with_premium_is_never_a_filter():
+    # premium + "expiring": the renewals_due reading is still possible, so it asks (as before)
+    result = r("premium of renewals expiring this quarter")
+    assert isinstance(result, Clarify) and result.field == "metric"
+    assert "renewals_due" in result.options
+
+
+def test_renewal_revenue_is_the_renewal_number():
+    from ask.queries import run
+
+    df = m.clean()
+    total = run(r("what's Arbol revenue YTD").spec, df, AS_OF)
+    renewal = run(r("renewal revenue").spec, df, AS_OF)
+    assert renewal.value < total.value
+    assert renewal.filters_text == "new/renewal business = renewal"
+
+
+def test_renewals_period_options_show_the_dates_used():
+    result = r("renewals due in Q4 and Q3")
+    assert isinstance(result, Clarify) and result.field == "period"
+    q4 = next(o for o in result.options if o.startswith("Q4"))
+    assert "Oct 12" in q4 and "Dec 31" in q4
+    assert "Oct 11" not in q4

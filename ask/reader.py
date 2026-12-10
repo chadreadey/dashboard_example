@@ -86,6 +86,7 @@ _INTENTS = [
     (_words(r"how many"), "policies_bound"),
     (_words(r"premium|gwp|gross|written|write"), "premium"),
 ]
+_INTENT_RENEWALS = next(p for p, metric in _INTENTS if metric == "renewals_due")
 # Words that ask "how much" without naming a metric: premium only when no row above matched.
 _GENERIC_PREMIUM = _words(r"how much|where are we|done|business|sent us|clients|brokers|who's sending")
 _TOP_ONE_ITEM = _words(r"deal|policy|policies")
@@ -102,6 +103,12 @@ _LOST = _words(r"lose|lost|losing")
 _AVERAGE = _words(r"average|avg|mean|median|per|ratio|percentage|share")
 _QUOTE = _words(r"quote|quoted|quotes")
 _PIPELINE_WORDING = _words(r"open|pipeline|not yet bound|sitting")
+
+# "renewal revenue" / "premium from renewals": renewal business, not renewals coming due. Only
+# when a revenue or premium word is there and nothing looks forward ("due", "expiring", ...).
+_RENEWAL_WORD = _words(r"renewals?")
+_FORWARD_RENEWAL = _words(r"due|up for renewal|expir\w*|coming up|upcoming|next")
+_RENEWAL_METRICS = [(p, metric) for p, metric in _INTENTS if metric in ("revenue", "premium")]
 
 # "Net premium" (after reinsurance/commission) isn't in the data; never read it as revenue.
 _NET_PREMIUM = _words(r"net\s+premiums?")
@@ -234,6 +241,33 @@ def _followup(previous: QuerySpec, e: Extracted, as_of: pd.Timestamp) -> QuerySp
     )
 
 
+def _renewal_business(e: Extracted) -> Extracted:
+    """Read "renewal(s)" next to a revenue or premium intent as business_type=renewal."""
+    text = e.text
+    if not _RENEWAL_WORD.search(text) or _FORWARD_RENEWAL.search(text):
+        return e
+    if not any(p.search(_RENEWAL_WORD.sub(" ", text)) for p, _ in _RENEWAL_METRICS):
+        return e
+    if e.filters.get("business_type", "renewal") != "renewal":
+        return e  # "new" named too: leave it to the competing-metric question
+    return replace(e, filters={**e.filters, "business_type": "renewal"}, text=_RENEWAL_WORD.sub(" ", text))
+
+
+def _forward_period_labels(e: Extracted, as_of: pd.Timestamp) -> Extracted:
+    """For a renewals question, label period options with the forward dates that will be used."""
+    if "period" not in e.conflicts or not _INTENT_RENEWALS.search(e.text):
+        return e
+    relabel = {}
+    for label, (key, p) in e.period_options.items():
+        used = _period("renewals_due", replace(e, period=p, period_key=key), as_of)
+        relabel[label] = f"{label.split(' (')[0]} ({used.label.split(' (')[-1]}" if " (" in used.label else used.label
+    return replace(
+        e,
+        conflicts={**e.conflicts, "period": [relabel.get(o, o) for o in e.conflicts["period"]]},
+        period_options={relabel[lb]: v for lb, v in e.period_options.items()},
+    )
+
+
 def _apply_choices(e: Extracted, choices: dict[str, str]) -> Extracted | None:
     """Settle the clarifying questions the user answered: each choice must be one of the values
     the extraction itself found ambiguous, else None (the choice can't be applied safely)."""
@@ -268,7 +302,7 @@ def read(
 ) -> Result:
     """`choices` answers earlier clarifying questions about this question (field -> chosen value)."""
     choices = choices or {}
-    e = extract(question, vocab, as_of)
+    e = _forward_period_labels(_renewal_business(extract(question, vocab, as_of)), as_of)
     if choices:
         chosen = _apply_choices(e, choices)
         if chosen is None:

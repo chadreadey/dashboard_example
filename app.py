@@ -2,7 +2,7 @@ import pandas as pd
 import streamlit as st
 
 import metrics as m
-from ask.engine import Session, choose, confirm, option_label, respond
+from ask.engine import METRIC_LABELS, Session, choose, confirm, option_label, respond
 from ask.fmt import usd
 
 st.set_page_config(page_title="Arbol Premium Dashboard", layout="wide")
@@ -77,6 +77,22 @@ st.divider()
 
 REPHRASE = 'OK — try rephrasing, e.g. "GWP this year" or "top brokers in LATAM".'
 HISTORY = 10
+# Source-table columns in words: no raw key ("premium_usd", "client_name") reaches the screen.
+COLUMN_LABELS = {
+    "policy_id": "policy",
+    "status": "status",
+    "premium_usd": "premium (USD)",
+    "quote_date": "quote date",
+    "bound_date": "bound date",
+    "expiry_date": "expiry date",
+    "plan_usd": "plan (USD)",
+    "actual_usd": "actual (USD)",
+    "variance_usd": "variance (USD)",
+    "pct_of_plan": "% of plan",
+    "bind_rate": "bind rate",
+    "decided": "decided quotes",
+    "still_open": "still open",
+}
 
 
 def md(text: str) -> str:
@@ -104,16 +120,33 @@ def on_ask(question: str) -> None:
     add_exchange(question, respond(question, session))
 
 
-def on_choose(exchange: dict, option: str) -> None:
+def readable(frame, metric: str):
+    """The frame with column and index names in words; "value" takes the metric's name."""
+
+    def name(key):
+        if key is None:
+            return None
+        if key == "value":
+            return METRIC_LABELS[metric]
+        return COLUMN_LABELS.get(key) or option_label("group_by", key).replace("_", " ")
+
+    out = frame.rename(columns=name)
+    out.index = out.index.rename(name(out.index.name))
+    return out
+
+
+def on_choose(exchange: dict, resp, option: str) -> None:
+    if exchange["resp"] is not resp:  # the button was drawn for an earlier response
+        return
     session, _ = ask_state()
-    resp = exchange["resp"]
     exchange["notes"].append(f"You chose: {option_label(resp.field, option)}")
     exchange["resp"] = choose(exchange["question"], resp.field, option, session, chosen=resp.chosen)
 
 
-def on_confirm(exchange: dict, yes: bool) -> None:
+def on_confirm(exchange: dict, resp, yes: bool) -> None:
+    if exchange["resp"] is not resp:  # the button was drawn for an earlier response
+        return
     session, _ = ask_state()
-    resp = exchange["resp"]
     exchange["notes"].append(resp.message)
     if yes:
         exchange["notes"].append("You confirmed.")
@@ -122,7 +155,7 @@ def on_confirm(exchange: dict, yes: bool) -> None:
         exchange["resp"] = None  # declined by the user: nothing to show but the rephrase hint
 
 
-def show_answer(answer) -> None:
+def show_answer(answer, metric: str) -> None:
     st.markdown(f"### {md(answer.headline)}")
     st.caption(md(f"Period: {answer.period_text} · Filters: {answer.filters_text}"))
     with st.expander("Where did this number come from?"):
@@ -131,8 +164,8 @@ def show_answer(answer) -> None:
         st.markdown(f"**Filters:** {md(answer.filters_text)}")
         st.markdown(f"**Policies counted:** {answer.policy_count:,}")
         if answer.table is not None:
-            st.dataframe(answer.table, width="stretch")
-        st.dataframe(answer.rows, hide_index=True, width="stretch")
+            st.dataframe(readable(answer.table, metric), width="stretch")
+        st.dataframe(readable(answer.rows, metric), hide_index=True, width="stretch")
 
 
 def show_exchange(exchange: dict, latest: bool) -> None:
@@ -144,7 +177,7 @@ def show_exchange(exchange: dict, latest: bool) -> None:
     if resp is None:
         st.info(md(REPHRASE))
     elif resp.kind == "answer":
-        show_answer(resp.answer)
+        show_answer(resp.answer, resp.spec.metric)
     elif resp.kind == "decline":
         st.info(md(resp.message))
         if latest:
@@ -156,14 +189,17 @@ def show_exchange(exchange: dict, latest: bool) -> None:
             slots = st.columns(min(len(resp.options), 4))
             for i, option in enumerate(resp.options):
                 slots[i % len(slots)].button(
-                    option_label(resp.field, option), key=f"{key}-opt-{i}", on_click=on_choose, args=(exchange, option)
+                    option_label(resp.field, option),
+                    key=f"{key}-opt-{i}",
+                    on_click=on_choose,
+                    args=(exchange, resp, option),
                 )
     elif resp.kind == "confirm":
         st.info(md(resp.message))
         if latest:
             yes, no = st.columns(2)
-            yes.button("Yes, show me", key=f"{key}-yes", on_click=on_confirm, args=(exchange, True))
-            no.button("No", key=f"{key}-no", on_click=on_confirm, args=(exchange, False))
+            yes.button("Yes, show me", key=f"{key}-yes", on_click=on_confirm, args=(exchange, resp, True))
+            no.button("No", key=f"{key}-no", on_click=on_confirm, args=(exchange, resp, False))
 
 
 st.subheader("Ask a question")

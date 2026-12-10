@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from ask.engine import Session
@@ -126,3 +127,38 @@ def test_history_keeps_the_last_ten_newest_last():
     assert len(asked) == 10
     assert asked[0].endswith("loss ratio? 2")
     assert asked[-1].endswith("loss ratio? 11")
+
+
+RAW_KEYS = {
+    "policy_id",
+    "client_name",
+    "line_of_business",
+    "premium_usd",
+    "quote_date",
+    "bound_date",
+    "expiry_date",
+    "value",
+    "plan_usd",
+    "actual_usd",
+    "variance_usd",
+    "pct_of_plan",
+    "bind_rate",
+    "still_open",
+}
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["top clients this year", "are we on plan", "is the bind rate getting better or worse", "renewal revenue"],
+)
+def test_source_tables_use_readable_column_names(question):
+    at = ask(app(), question)
+    ask_frames = [df.value for df in at.dataframe][2:]  # the dashboard itself draws the first two
+    assert ask_frames
+    for frame in ask_frames:
+        names = set(map(str, frame.columns)) | {str(n) for n in frame.index.names if n is not None}
+        assert not names & RAW_KEYS, names & RAW_KEYS
+        assert not any("_" in n for n in names), names
+    if question == "top clients this year":
+        assert "written premium (GWP)" in ask_frames[0].columns
+        assert ask_frames[0].index.name == "client"
