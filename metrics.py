@@ -125,10 +125,29 @@ def open_pipeline(df: pd.DataFrame) -> pd.DataFrame:
     return df[df["status"] == "quoted"].sort_values("premium_usd", ascending=False)
 
 
-def renewals_due(df: pd.DataFrame, as_of, days: int = 90) -> pd.DataFrame:
+def renewals_due(df: pd.DataFrame, as_of, days: int = 90, end=None) -> pd.DataFrame:
+    """Bound policies expiring soon. With `end`, the window is as_of + 1 day .. end."""
     b = bound(df)
-    end = pd.Timestamp(as_of) + pd.Timedelta(days=days)
-    return b[_in_range(b["expiry_date"], as_of, end)].sort_values("expiry_date")
+    if end is None:
+        return b[_in_range(b["expiry_date"], as_of, pd.Timestamp(as_of) + pd.Timedelta(days=days))].sort_values(
+            "expiry_date"
+        )
+    return b[_in_range(b["expiry_date"], pd.Timestamp(as_of) + pd.Timedelta(days=1), end)].sort_values("expiry_date")
+
+
+def bind_rate_by_quarter(df: pd.DataFrame, start, end) -> pd.DataFrame:
+    """Bind rate per quote_date quarter ("2025Q1"), with decided and still-open quote counts."""
+    q = df[_in_range(df["quote_date"], start, end)]
+    label = q["quote_date"].dt.to_period("Q").astype(str)
+    rows = {}
+    for lab, g in q.groupby(label):
+        decided = g[g["status"] != "quoted"]
+        rows[lab] = {
+            "bind_rate": float((decided["status"] == "bound").mean()) if len(decided) else float("nan"),
+            "decided": len(decided),
+            "still_open": int((g["status"] == "quoted").sum()),
+        }
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["bind_rate", "decided", "still_open"])
 
 
 def _daily_plan(plan: pd.DataFrame | None = None) -> pd.DataFrame:
