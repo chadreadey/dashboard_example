@@ -15,7 +15,16 @@ def _fmt(d: pd.Timestamp) -> str:
 
 
 def _make(phrase: str, start: pd.Timestamp, end: pd.Timestamp) -> Period:
-    return Period(start, end, f"{phrase} ({_fmt(start)} – {_fmt(end)}, {end.year})")
+    if start.year == end.year:
+        span = f"{_fmt(start)} – {_fmt(end)}, {end.year}"
+    else:
+        span = f"{_fmt(start)}, {start.year} – {_fmt(end)}, {end.year}"
+    return Period(start, end, f"{phrase} ({span})")
+
+
+def _require_started(phrase: str, start: pd.Timestamp, as_of: pd.Timestamp) -> None:
+    if start > as_of:
+        raise ValueError(f"{phrase} hasn't started yet (data as of {_fmt(as_of)}, {as_of.year})")
 
 
 def _capped(phrase: str, start: pd.Timestamp, natural_end: pd.Timestamp, as_of: pd.Timestamp) -> Period:
@@ -66,6 +75,7 @@ def quarter(as_of: pd.Timestamp, q: int, year: int | None = None) -> Period:
         # most recent occurrence of quarter q that has started
         year = as_of.year if _quarter_bounds(as_of.year, q)[0] <= as_of else as_of.year - 1
     start, end = _quarter_bounds(year, q)
+    _require_started(f"Q{q} {year}", start, as_of)
     return _capped(f"Q{q} {year}", start, end, as_of)
 
 
@@ -73,11 +83,14 @@ def month(as_of: pd.Timestamp, m: int, year: int | None = None) -> Period:
     if year is None:
         year = as_of.year if pd.Timestamp(year=as_of.year, month=m, day=1) <= as_of else as_of.year - 1
     start = pd.Timestamp(year=year, month=m, day=1)
+    _require_started(f"{start:%B %Y}", start, as_of)
     return _capped(f"{start:%B %Y}", start, start + pd.offsets.MonthEnd(0), as_of)
 
 
 def year(as_of: pd.Timestamp, y: int) -> Period:
-    return _capped(str(y), pd.Timestamp(year=y, month=1, day=1), pd.Timestamp(year=y, month=12, day=31), as_of)
+    start = pd.Timestamp(year=y, month=1, day=1)
+    _require_started(str(y), start, as_of)
+    return _capped(str(y), start, pd.Timestamp(year=y, month=12, day=31), as_of)
 
 
 def rest_of_year(as_of: pd.Timestamp) -> Period:

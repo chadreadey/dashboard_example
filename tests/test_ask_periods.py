@@ -72,3 +72,16 @@ def test_spec_rejects_unknown_metric_filter_and_group():
 def test_spec_accepts_valid():
     s = QuerySpec("premium", filters={"region": "EMEA"}, group_by="month", top_n=5)
     assert s.period is None and s.compare_last_year is False
+
+
+@pytest.mark.parametrize(
+    "fn, args, name",
+    [(P.quarter, (1, 2027), "Q1 2027"), (P.month, (12, 2026), "December 2026"), (P.year, (2027,), "2027")],
+)
+def test_future_period_raises(fn, args, name):
+    with pytest.raises(ValueError, match=f"{name} hasn't started yet"):
+        fn(AS_OF, *args)
+
+
+def test_cross_year_label_shows_both_years():
+    assert P.next_days(AS_OF, 90).label == "next 90 days (Oct 12, 2026 – Jan 9, 2027)"
