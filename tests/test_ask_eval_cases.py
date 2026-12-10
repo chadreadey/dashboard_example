@@ -17,3 +17,12 @@ def test_cases_are_well_formed():
         if case.previous is not None:
             earlier = questions[:i]
             assert case.previous in earlier, f"case {i + 1}: previous is not an earlier question"
+
+
+def test_adversarial_cases_are_well_formed():
+    from ask.eval_cases import ADVERSARIAL
+
+    keys = [(case.previous, case.question) for case in ADVERSARIAL]
+    assert len(set(keys)) == len(keys), "cases must be unique"
+    for case in ADVERSARIAL:
+        assert case.expect in ("decline", "clarify", "unknown"), case.question

@@ -13,9 +13,9 @@ from dataclasses import dataclass, replace
 import pandas as pd
 
 from ask import periods
-from ask.queries import FIELD_WORDS, Unanswerable, check_plan_filters
+from ask.queries import FIELD_WORDS, Unanswerable, check_spec
 from ask.spec import FILTER_FIELDS, QuerySpec
-from ask.vocab import _GROUP_BY, _TOP_WORD, Extracted, Vocab, extract
+from ask.vocab import GROUP_BY, TOP_WORD, Extracted, Vocab, extract
 
 
 @dataclass
@@ -65,6 +65,7 @@ _DECLINES = [
         "I can't leave a group out yet. Ask about the group you want, or the total.",
     ),
 ]
+LEAVE_OUT = _DECLINES[-1][1]
 FORECAST = "I can't answer that: I only report what has already happened."
 WHY = "I can show the numbers, not the reasons behind them."
 WHY_SUGGESTIONS = [
@@ -159,10 +160,31 @@ _FORWARD_NAMED = {
 }
 
 
-def _decline(e: Extracted, question: str) -> Decline | None:
+def _unknown_terms_message(e: Extracted, question: str, vocab: Vocab) -> str:
+    """Name what the data doesn't have and say what it does have, in one or two sentences."""
+    names = " or ".join(e.unknown_terms)
+    places = [t for t in e.unknown_terms if re.search(rf"\b(?:in|at)\s+(?:the\s+)?{re.escape(t)}", question)]
+    if places:
+        return (
+            f"I can't filter by {names}. The data has region ({', '.join(vocab.regions)}) and country "
+            f"({', '.join(vocab.countries)}), but not states or cities."
+        )
+    if re.search(r"underwr", question.lower()):
+        return f"I can't filter by {names}. The underwriters in the data are {', '.join(vocab.underwriters)}."
+    return (
+        f"I can't filter by {names}. The data has line of business ({', '.join(vocab.lobs)}), region, country, "
+        f"and clients, brokers and underwriters by name (for example {vocab.brokers[0]})."
+    )
+
+
+def _decline(e: Extracted, question: str, vocab: Vocab) -> Decline | None:
     for pattern, message in _DECLINES:
         if pattern.search(e.text):
             return Decline(message, [])
+    if e.negated:
+        return Decline(LEAVE_OUT, [])
+    if e.unknown_terms:
+        return Decline(_unknown_terms_message(e, question, vocab), [])
     if e.forecast:
         return Decline(FORECAST, [])
     if re.search(r"\bwhy\b", question.lower()):
@@ -214,7 +236,7 @@ def _unanswerable_shape(e: Extracted, metrics: list[str]) -> str | None:
     text = e.text
     if _LOST.search(text):
         return "lost"
-    if "bind_rate" not in metrics and _AVERAGE.search(_GROUP_BY.sub(" ", text)):
+    if "bind_rate" not in metrics and _AVERAGE.search(GROUP_BY.sub(" ", text)):
         return "average"
     if _QUOTE.search(text) and not _PIPELINE_WORDING.search(text) and "bind_rate" not in metrics:
         return "quote"
@@ -224,7 +246,8 @@ def _unanswerable_shape(e: Extracted, metrics: list[str]) -> str | None:
     return None
 
 
-def _period(metric: str, e: Extracted, as_of: pd.Timestamp):
+def forward_period(metric: str, e: Extracted, as_of: pd.Timestamp):
+    """The period a spec for `metric` uses: renewals look forward from the as-of date."""
     if metric == "renewals_due":
         if e.period_key in _FORWARD:
             return _FORWARD[e.period_key](as_of)
@@ -236,7 +259,7 @@ def _period(metric: str, e: Extracted, as_of: pd.Timestamp):
 def _followup(previous: QuerySpec, e: Extracted, as_of: pd.Timestamp) -> QuerySpec:
     return replace(
         previous,
-        period=_period(previous.metric, e, as_of) if e.period is not None else previous.period,
+        period=forward_period(previous.metric, e, as_of) if e.period is not None else previous.period,
         filters={**previous.filters, **e.filters},
         group_by=e.group_by if e.group_by is not None else previous.group_by,
         top_n=e.top_n if e.top_n is not None else previous.top_n,
@@ -285,7 +308,7 @@ def _forward_period_labels(e: Extracted, as_of: pd.Timestamp) -> Extracted:
         return e
     relabel = {}
     for label, (key, p) in e.period_options.items():
-        used = _period("renewals_due", replace(e, period=p, period_key=key), as_of)
+        used = forward_period("renewals_due", replace(e, period=p, period_key=key), as_of)
         relabel[label] = f"{label.split(' (')[0]} ({used.label.split(' (')[-1]}" if " (" in used.label else used.label
     return replace(
         e,
@@ -309,7 +332,7 @@ def _apply_choices(e: Extracted, choices: dict[str, str]) -> Extracted | None:
         elif fld == "group_by" and option in e.conflicts.get("group_by", []):
             e.group_by = option
             del e.conflicts["group_by"]
-            if e.top_n is None and option in ("client_name", "broker") and _TOP_WORD.search(e.text):
+            if e.top_n is None and option in ("client_name", "broker") and TOP_WORD.search(e.text):
                 e.top_n = 10  # the same rule extract() applies to "top clients" / "biggest brokers"
         elif fld in FILTER_FIELDS and option in e.conflicts.get(fld, []):
             e.filters[fld] = option
@@ -341,7 +364,7 @@ def read(
         if chosen is None:
             return Decline(CHOICE_NOT_APPLIED, [])
         e = chosen
-    if declined := _decline(e, question):
+    if declined := _decline(e, question, vocab):
         return declined
     which = _WHICH_FIELD.search(e.text)
     ranking = bool(which and _RANKING.search(e.text))
@@ -378,7 +401,7 @@ def read(
     if metric is not None:
         spec = QuerySpec(
             metric,
-            period=_period(metric, e, as_of),
+            period=forward_period(metric, e, as_of),
             filters=dict(e.filters),
             group_by=group_by,
             top_n=top_n,
@@ -389,14 +412,18 @@ def read(
             spec.filters = {**previous.filters, **e.filters}
             if e.period is None:
                 spec.period = previous.period
-    elif previous is not None:
+    elif previous is not None and _adds_something(e):
         spec, followup = _followup(previous, e, as_of), True
-    else:
+    else:  # nothing new to apply ("what's the weather"): never re-answer the previous question
         return Unknown(e, "no_intent")
 
-    if spec.metric == "plan_vs_actual":
-        try:
-            check_plan_filters(spec.filters)
-        except Unanswerable as err:
-            return Decline(str(err), [])
+    try:  # the spec rules run() enforces too (plan breakdowns, past pipeline, comparisons)
+        check_spec(spec, as_of)
+    except Unanswerable as err:
+        return Decline(str(err), [])
     return Read(spec, followup)
+
+
+def _adds_something(e: Extracted) -> bool:
+    """Whether a message without a metric changes the previous question at all."""
+    return bool(e.filters or e.period is not None or e.group_by or e.top_n or e.compare_last_year)

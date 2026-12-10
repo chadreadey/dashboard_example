@@ -141,13 +141,19 @@ def test_confirm_message_describes_the_whole_spec():
     assert resp.message.startswith("I read this as: Total GWP, ")
 
 
-def test_confirm_message_names_grouping_top_n_and_comparison_in_words():
-    resp = respond("Energy in LATAM this quarter by broker top 5 vs last year", session("premium"))
+def test_confirm_message_names_grouping_and_top_n_in_words():
+    resp = respond("Energy in LATAM this quarter by broker top 5", session("premium"))
     assert resp.kind == "confirm"
     assert "Line of business: Energy" in resp.message
     assert "by broker" in resp.message
     assert "top 5" in resp.message
-    assert "vs last year" in resp.message
+
+
+def test_confirm_never_offers_a_comparison_run_would_ignore():
+    # a breakdown isn't compared with last year, so the guess is declined, not confirmed "vs last year"
+    resp = respond("Energy in LATAM this quarter by broker top 5 vs last year", session("premium"))
+    assert resp.kind == "decline"
+    assert resp.message == "I can compare a single total with last year, not a breakdown or list."
 
 
 def test_confirm_message_spells_out_the_default_period_and_aggregate():
@@ -438,3 +444,45 @@ def test_new_and_renewal_revenue_shows_both_lines():
     resp = respond("new and renewal revenue", session())
     assert resp.kind == "answer"
     assert set(resp.answer.table.index) == {"new", "renewal"}
+
+
+# --- final review: one source of truth --------------------------------------------------
+
+
+def test_every_metric_table_covers_exactly_the_metrics():
+    import ask.queries as q
+    from ask import llm
+
+    system = {line.split(":")[0] for line in llm._SYSTEM.splitlines()[1:]} - {"unsupported"}
+    for table in (q.NAMES, q.DEFINITIONS, ask.engine._METRIC_WORDS, ask.engine.METRIC_LABELS):
+        assert set(table) == set(METRICS)
+    assert system == set(METRICS)
+
+
+def test_private_helpers_are_public():
+    from ask.periods import make
+    from ask.reader import forward_period
+    from ask.vocab import GROUP_BY, TOP_WORD
+
+    assert callable(make) and callable(forward_period)
+    assert GROUP_BY.search("by region") and TOP_WORD.search("top")
+
+
+def test_answers_match_the_dashboard_tiles():
+    import metrics as m
+
+    df, as_of = _BASE.df, _BASE.as_of
+    year_start = pd.Timestamp(year=as_of.year, month=1, day=1)
+    week_start = as_of - pd.Timedelta(days=6)
+    tiles = {
+        "GWP this year": m.gwp(df, year_start, as_of),
+        "revenue this year": m.arbol_revenue(df, year_start, as_of),
+        "how many policies did we bind this year": len(m.policies_bound(df, year_start, as_of)),
+        "GWP last 7 days": m.policies_bound(df, week_start, as_of)["premium_usd"].sum(),
+        "pipeline": m.open_pipeline(df)["premium_usd"].sum(),
+        "bind rate this year": m.bind_rate(df, year_start, as_of),
+    }
+    for question, tile in tiles.items():
+        resp = respond(question, session())
+        assert resp.kind == "answer", (question, resp.message)
+        assert resp.answer.value == pytest.approx(tile), question

@@ -64,6 +64,10 @@ class Extracted:
     unparsed_period: str | None = None
     # for a period conflict: each named period's label -> (period key, Period), so a choice can apply it
     period_options: dict[str, tuple[str, Period]] = field(default_factory=dict)
+    # a negator ("not", "non-", "but", "ex", ...) just before a filter value: a group left out
+    negated: bool = False
+    # names and places the data doesn't have ("New York", "Marine"), in question order
+    unknown_terms: list[str] = field(default_factory=list)
 
 
 def _words(pattern: str, flags: int = 0) -> re.Pattern:
@@ -86,6 +90,8 @@ _REGION_SYNONYMS = {k.lower(): v for k, v in REGION_MAP.items() if k != "US"} | 
     "europe": "EMEA",
 }
 _US_CASE_SENSITIVE = _words(r"US|U\.S\.")
+# lowercase "us" is the region only right after "in" / "in the" ("who's sending us" is not)
+_IN_THE_US = _words(r"in\s+(?:the\s+)?us")
 
 _LOB_SYNONYMS = {
     "hospitality & events": "Hospitality & Events",
@@ -168,9 +174,14 @@ def _num(s: str) -> int:
     return int(s) if s.isdigit() else _NUMBER_WORDS[s]
 
 
-_GROUP_BY = _words(
-    r"(?:by|per)\s+(?:the\s+)?(regions?|countr(?:y|ies)|lines?\s+of\s+business|lobs?|lines?|products?|brokers?"
-    r"|clients?|customers?|underwriters?|business\s+type|months?|quarters?)"
+_GROUP_WORD = (
+    r"regions?|countr(?:y|ies)|lines?\s+of\s+business|lobs?|lines?|products?|brokers?"
+    r"|clients?|customers?|underwriters?|business\s+type|months?|quarters?"
+)
+# "by region", and a second breakdown joined to it ("by region and broker"): group 2
+GROUP_BY = _words(
+    rf"(?:by|per)\s+(?:the\s+)?({_GROUP_WORD})"
+    rf"(?:\s*(?:,|and|or|&|vs\.?|versus)\s*(?:(?:by|per)\s+)?(?:the\s+)?({_GROUP_WORD}))?"
 )
 _GROUP_NOUNS = [
     (_words(r"clients|customers"), "client_name"),
@@ -178,7 +189,7 @@ _GROUP_NOUNS = [
 ]
 _TOP_N = _words(rf"(?:top|biggest|largest)\s+(\d+|{'|'.join(_NUMBER_WORDS)})")
 _TOP_ONE = _words(r"(?:biggest|largest)\s+(?:deal|policy)")
-_TOP_WORD = _words(r"top|biggest|largest")
+TOP_WORD = _words(r"top|biggest|largest")
 
 
 def _group_field(word: str) -> str:
@@ -199,7 +210,7 @@ def _group_field(word: str) -> str:
     ]:
         if word.startswith(prefix):
             return name
-    raise AssertionError(word)  # unreachable: _GROUP_BY only captures the words above
+    raise AssertionError(word)  # unreachable: GROUP_BY only captures the words above
 
 
 class _Question:
@@ -245,8 +256,10 @@ class _Found:
 
     def __init__(self) -> None:
         self.values: dict[str, list[str]] = {}
+        self.spans: list[tuple[int, int]] = []  # where each value was named, for the negation check
 
-    def add(self, fld: str, value: str) -> None:
+    def add(self, fld: str, value: str, matches: list[re.Match] = ()) -> None:
+        self.spans += [mt.span() for mt in matches]
         seen = self.values.setdefault(fld, [])
         if value not in seen:
             seen.append(value)
@@ -260,16 +273,17 @@ class _Found:
 def _match_names(q: _Question, found: _Found, fld: str, names: dict[str, str], remove: bool = False) -> None:
     """Match lowercase phrases (longest first) and record their canonical values."""
     for phrase in sorted(names, key=len, reverse=True):
-        if q.take(_words(_phrase(phrase)), remove=remove):
-            found.add(fld, names[phrase])
+        if matches := q.take(_words(_phrase(phrase)), remove=remove):
+            found.add(fld, names[phrase], matches)
 
 
-def _client_candidates(q: _Question, vocab: Vocab) -> list[str]:
+def _client_candidates(q: _Question, vocab: Vocab) -> tuple[list[str], list[tuple[int, int]]]:
     """Clients containing any run of adjacent question words, except runs made only of
     words other rules own (stop, region, country, line, broker, underwriter, period, group,
     metric words). Single words count only when not part of a matched longer run ("gulf"
     in "Gulf Coast" adds nothing beyond the run). Matched words are consumed so they
-    don't also become filters (the "energy" in "energy trading" is not a line)."""
+    don't also become filters (the "energy" in "energy trading" is not a line). Returns the
+    candidates and the spans they were matched at."""
     ignore = set(_IGNORE)
     for name in vocab.countries + vocab.brokers + vocab.underwriters:
         ignore |= set(_TOKEN.findall(name.lower()))
@@ -309,7 +323,7 @@ def _client_candidates(q: _Question, vocab: Vocab) -> list[str]:
                 spans.append(seg[i].span())
     for start, end in spans:
         q.consume(start, end)
-    return sorted(found)
+    return sorted(found), spans
 
 
 def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]], bool, bool, list[str]]:
@@ -381,6 +395,110 @@ def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]
     return found, state["forecast"], state["out_of_range"], unsupported
 
 
+# --- negation and unknown terms --------------------------------------------------------
+
+# A negator within three words before a filter value leaves that group out ("not including
+# Energy"). "but", "less", "minus", "ex" and "no" negate only directly before it ("all lines
+# but Energy"), so "ok but just APAC" still means APAC.
+_NEGATOR = re.compile(r"not|non|excl\w*|except(?:ing)?|without|\w+n't|isnt|arent|wasnt|dont|doesnt|didnt")
+_NEGATOR_NEXT_TO = re.compile(r"but|less|minus|ex|no")
+_NEG_TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
+
+
+def _negated(q: _Question, spans: list[tuple[int, int]]) -> bool:
+    for start, _ in spans:
+        before = _NEG_TOKEN.findall(q.full[:start])[-3:]
+        if any(_NEGATOR.fullmatch(w) for w in before) or (before and _NEGATOR_NEXT_TO.fullmatch(before[-1])):
+            return True
+    return False
+
+
+# Words that are never a name or place on their own, beyond _STOP: the reader's intent and
+# decline words, negators, and plain question English. A capitalised word outside these that
+# no rule read is something the data doesn't have.
+_KNOWN = (
+    _STOP
+    | set(_NUMBER_WORDS)
+    | set(
+        "target targets conversion hit hits quoted sitting expiring expire expires expiry expired gross keep "
+        "cut closed close list listed loss losses claim profit profits margin margins commission commissions "
+        "brokerage fee fees excluding exclude excluded except outside other than apart besides without average "
+        "avg mean median ratio percentage percent share lose lost losing due upcoming coming net highest lowest "
+        "best worst least more fewer less minus ex excl non not no yes including include includes included "
+        "can could would should will shall may might must please hey hi hello okay thanks thank also then now "
+        "give show tell get got pull break down compare let let's need want know see look looking much many "
+        "all each every any some both either neither only really quick quickly roughly approximately exactly "
+        "overall altogether combined general particular whole entire doing going right currently current "
+        "latest recent recently today yesterday is isn't are aren't was wasn't were weren't don't doesn't "
+        "didn't hasn't haven't i'm i'd we're we've we'd they them their here it's its that's how's where's "
+        "whom whose whats hows as like into out off under above below between among across through via "
+        "quarterly monthly annual annually yearly weekly daily period periods date dates far usd dollars "
+        "amount amounts value values volume size status insurance book portfolio account accounts underwrite "
+        "underwrites underwrote underwritten underwriting bind binds binding sold sell sales won win wins "
+        "performance performing results result summary overview breakdown split mix rank ranking ranked "
+        "group grouped big bigger small smaller large larger high higher low lower good well bad numbers "
+        "number figure figures data dashboard moment glance detail full brief terms progress review "
+        "agreed agree live".split()
+    )
+)
+# For the word after in/for/from/at: "new" and "us" are places there ("in new york", "in the us").
+_KNOWN_AFTER_PREP = _KNOWN - {"new", "us"}
+_WORD = re.compile(r"[A-Za-z0-9]+(?:['&-][A-Za-z0-9]+)*")
+_PREP_WORD = r"[a-z0-9][a-z0-9'&.-]*"
+_AFTER_PREP = re.compile(
+    rf"(?<![\w\x00])(?:in|for|from|at)\s+(?:(?:the|a|an)\s+)?({_PREP_WORD})(?:\s+({_PREP_WORD}))?(?![\w\x00])"
+)
+
+
+def _unknown_terms(q: _Question, candidate_spans: list[tuple[int, int]]) -> list[str]:
+    """Words no rule read that look like a name or place: (a) capitalised or all-caps words
+    outside _KNOWN, joined into runs ("New York", "Acme Corp"); (b) the word after in / for /
+    from / at when it isn't known, for lowercase places ("in new york", "in texas")."""
+    orig = "".join(q.orig)
+    terms: list[tuple[int, int]] = []
+
+    # (a) runs of capitalised words separated only by spaces
+    runs: list[list[re.Match]] = []
+    for mt in _WORD.finditer(orig):
+        if not mt.group()[0].isupper():
+            runs.append([])
+            continue
+        if runs and runs[-1] and orig[runs[-1][-1].end() : mt.start()].strip(" ") == "":
+            runs[-1].append(mt)
+        else:
+            runs.append([mt])
+    for run in runs:
+        unknown = [i for i, mt in enumerate(run) if mt.group().lower() not in _KNOWN]
+        if not unknown:
+            continue
+        first, last = unknown[0], unknown[-1]
+        if first > 0 and run[first - 1].group().lower() == "new":  # "New York", "New Jersey"
+            first -= 1
+        start, end = run[first].start(), run[last].end()
+        # the rest of a partly matched client name ("Gulf Coast Energy Tradng") goes to the clarify
+        if any(orig[e:start].strip(" ") == "" and e <= start for _, e in candidate_spans):
+            continue
+        terms.append((start, end))
+
+    # (b) the word after a preposition, lowercase included
+    lower = "".join(q.lower)
+    for mt in _AFTER_PREP.finditer(lower):
+        w1, w2 = (mt.group(1) or "").rstrip("."), (mt.group(2) or "").rstrip(".")
+        if w1 == "new":
+            if not w2 or w2 in _KNOWN_AFTER_PREP:
+                continue
+            span = (mt.start(1), mt.start(2) + len(w2))
+        elif w1 in _KNOWN_AFTER_PREP or w1.isdigit():
+            continue
+        elif w2 and w2 not in _KNOWN_AFTER_PREP and not w2.isdigit():
+            span = (mt.start(1), mt.start(2) + len(w2))
+        else:
+            span = (mt.start(1), mt.start(1) + len(w1))
+        if not any(s < span[1] and span[0] < e for s, e in terms):
+            terms.append(span)
+    return [orig[s:e] for s, e in sorted(terms)]
+
+
 def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     q = _Question(question)
     found = _Found()
@@ -389,15 +507,15 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     _match_names(q, found, "client_name", {c.lower(): c for c in vocab.clients}, remove=True)
     for broker in sorted(vocab.brokers, key=len, reverse=True):
         suffix = _NOT_DIRECT_WRITTEN if broker == "Direct" else ""
-        if q.take(_words(_phrase(broker) + suffix), remove=True):
-            found.add("broker", broker)
+        if matches := q.take(_words(_phrase(broker) + suffix), remove=True):
+            found.add("broker", broker, matches)
 
     # (3) underwriters by surname (or "A. Gupta").
     for uw in vocab.underwriters:
         *initials, surname = uw.split()
         prefix = rf"(?:{_phrase(' '.join(initials))}\s*)?" if initials else ""
-        if q.take(_words(prefix + re.escape(surname.lower()))):
-            found.add("underwriter", uw)
+        if matches := q.take(_words(prefix + re.escape(surname.lower()))):
+            found.add("underwriter", uw, matches)
 
     # (4) comparison phrases, removed. "vs <year>" compares only against last year.
     compare_last_year = False
@@ -409,23 +527,25 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
             compare_last_year = True
 
     # Partial client names: only when no full name matched.
-    candidates = [] if "client_name" in found.values else _client_candidates(q, vocab)
+    candidates, candidate_spans = ([], []) if "client_name" in found.values else _client_candidates(q, vocab)
 
     # (5) regions, countries, lines of business, business type. An all-caps question
     # can't tell "US" from "us": that "US" is reported as a region conflict, never dropped.
     caps_us = False
-    if q.take(_US_CASE_SENSITIVE, case_sensitive=True):
+    if matches := q.take(_US_CASE_SENSITIVE, case_sensitive=True):
         if question.isupper():
             caps_us = True
         else:
-            found.add("region", "US")
+            found.add("region", "US", matches)
+    if matches := q.take(_IN_THE_US):
+        found.add("region", "US", matches)
     _match_names(q, found, "region", _REGION_SYNONYMS)
     _match_names(q, found, "country", {c.lower(): c for c in vocab.countries})
     lobs = {k: v for k, v in _LOB_SYNONYMS.items() if v in vocab.lobs} | {lob.lower(): lob for lob in vocab.lobs}
     _match_names(q, found, "line_of_business", lobs)
     for pattern, value in _BUSINESS_TYPE:
-        if q.take(pattern, remove=True):
-            found.add("business_type", value)
+        if matches := q.take(pattern, remove=True):
+            found.add("business_type", value, matches)
 
     filters, conflicts = found.resolve()
     if caps_us:
@@ -447,7 +567,7 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         period_key, period = next(iter(distinct.values()))
 
     # (7) grouping and top N.
-    by = list(dict.fromkeys(_group_field(mt.group(1)) for mt in q.take(_GROUP_BY)))
+    by = list(dict.fromkeys(_group_field(w) for mt in q.take(GROUP_BY) for w in mt.groups() if w))
     source = "".join(q.lower)
     nouns = [fld for pattern, fld in _GROUP_NOUNS if pattern.search(source)]
     group_by: str | None = None
@@ -463,7 +583,7 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
             group_by = "quarter"
         if period is None:
             period_key = "trend"
-            period = periods._make("since Jan 1, 2025", TREND_START, as_of)
+            period = periods.make("since Jan 1, 2025", TREND_START, as_of)
 
     # A time word nobody read means the period would be a guess: report it instead.
     if unsupported:
@@ -481,7 +601,7 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         top_n = int(n) if n.isdigit() else _NUMBER_WORDS[n]
     elif _TOP_ONE.search(source):
         top_n = 1
-    elif group_by in ("client_name", "broker") and _TOP_WORD.search(source):
+    elif group_by in ("client_name", "broker") and TOP_WORD.search(source):
         top_n = 10
 
     return Extracted(
@@ -498,4 +618,6 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         conflicts=conflicts,
         unparsed_period=unparsed_period,
         period_options=period_options,
+        negated=_negated(q, found.spans),
+        unknown_terms=_unknown_terms(q, candidate_spans),
     )

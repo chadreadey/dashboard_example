@@ -14,7 +14,7 @@ def _fmt(d: pd.Timestamp) -> str:
     return f"{d:%b} {d.day}"
 
 
-def _make(phrase: str, start: pd.Timestamp, end: pd.Timestamp) -> Period:
+def make(phrase: str, start: pd.Timestamp, end: pd.Timestamp) -> Period:
     if start.year == end.year:
         span = f"{_fmt(start)} – {_fmt(end)}, {end.year}"
     else:
@@ -28,7 +28,7 @@ def _require_started(phrase: str, start: pd.Timestamp, as_of: pd.Timestamp) -> N
 
 
 def _capped(phrase: str, start: pd.Timestamp, natural_end: pd.Timestamp, as_of: pd.Timestamp) -> Period:
-    return _make(phrase, start, min(natural_end, as_of))
+    return make(phrase, start, min(natural_end, as_of))
 
 
 def _quarter_bounds(year: int, q: int) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -41,20 +41,20 @@ def _quarter_of(d: pd.Timestamp) -> tuple[int, int]:
 
 
 def ytd(as_of: pd.Timestamp) -> Period:
-    return _make("this year", pd.Timestamp(year=as_of.year, month=1, day=1), as_of)
+    return make("this year", pd.Timestamp(year=as_of.year, month=1, day=1), as_of)
 
 
 def last_days(as_of: pd.Timestamp, n: int) -> Period:
-    return _make(f"last {n} days", as_of - (n - 1) * _DAY, as_of)
+    return make(f"last {n} days", as_of - (n - 1) * _DAY, as_of)
 
 
 def this_month(as_of: pd.Timestamp) -> Period:
-    return _make("this month", as_of.replace(day=1), as_of)
+    return make("this month", as_of.replace(day=1), as_of)
 
 
 def last_month(as_of: pd.Timestamp) -> Period:
     end = as_of.replace(day=1) - _DAY
-    return _make("last month", end.replace(day=1), end)
+    return make("last month", end.replace(day=1), end)
 
 
 def this_quarter(as_of: pd.Timestamp) -> Period:
@@ -67,7 +67,7 @@ def last_quarter(as_of: pd.Timestamp) -> Period:
     year, q = _quarter_of(as_of)
     year, q = (year - 1, 4) if q == 1 else (year, q - 1)
     start, end = _quarter_bounds(year, q)
-    return _make("last quarter", start, end)
+    return make("last quarter", start, end)
 
 
 def quarter(as_of: pd.Timestamp, q: int, year: int | None = None) -> Period:
@@ -94,28 +94,28 @@ def year(as_of: pd.Timestamp, y: int) -> Period:
 
 
 def rest_of_year(as_of: pd.Timestamp) -> Period:
-    return _make("rest of this year", as_of + _DAY, pd.Timestamp(year=as_of.year, month=12, day=31))
+    return make("rest of this year", as_of + _DAY, pd.Timestamp(year=as_of.year, month=12, day=31))
 
 
 def rest_of_month(as_of: pd.Timestamp) -> Period:
-    return _make("rest of this month", as_of + _DAY, as_of + pd.offsets.MonthEnd(0))
+    return make("rest of this month", as_of + _DAY, as_of + pd.offsets.MonthEnd(0))
 
 
 def rest_of_quarter(as_of: pd.Timestamp) -> Period:
-    return _make("rest of this quarter", as_of + _DAY, _quarter_bounds(*_quarter_of(as_of))[1])
+    return make("rest of this quarter", as_of + _DAY, _quarter_bounds(*_quarter_of(as_of))[1])
 
 
 def next_days(as_of: pd.Timestamp, n: int) -> Period:
-    return _make(f"next {n} days", as_of + _DAY, as_of + n * _DAY)
+    return make(f"next {n} days", as_of + _DAY, as_of + n * _DAY)
 
 
 def all_time(as_of: pd.Timestamp) -> Period:
-    return _make("all time", DATA_START, as_of)
+    return make("all time", DATA_START, as_of)
 
 
 def same_window_last_year(p: Period) -> Period:
     shift = pd.DateOffset(years=1)
-    return _make("same period last year", p.start - shift, p.end - shift)
+    return make("same period last year", p.start - shift, p.end - shift)
 
 
 def default_for(metric: str, as_of: pd.Timestamp) -> Period | None:

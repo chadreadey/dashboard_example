@@ -18,7 +18,7 @@ import pandas as pd
 import metrics as m
 from ask import llm, periods
 from ask.queries import FIELD_WORDS, GROUP_WORDS, Answer, Unanswerable, run
-from ask.reader import CHOICE_NOT_APPLIED, Clarify, Decline, Read, Result, Unknown, _period, read
+from ask.reader import CHOICE_NOT_APPLIED, Clarify, Decline, Read, Result, Unknown, forward_period, read
 from ask.spec import QuerySpec
 from ask.vocab import Extracted, Vocab
 
@@ -141,7 +141,7 @@ def _guess(question: str, e: Extracted, session: Session) -> Response:
     try:
         spec = QuerySpec(
             metric,
-            period=_period(metric, e, session.as_of),
+            period=forward_period(metric, e, session.as_of),
             filters=dict(e.filters),
             group_by=e.group_by,
             top_n=e.top_n,

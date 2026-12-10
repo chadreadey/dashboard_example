@@ -107,6 +107,29 @@ def check_plan_filters(filters: dict[str, str]) -> None:
             )
 
 
+NO_COMPARE = "I can compare a single total with last year, not a breakdown or list."
+# run() compares these metrics' single totals with last year; every other shape declines.
+_COMPARED = ("premium", "revenue", "policies_bound", "bind_rate")
+
+
+def check_spec(spec: QuerySpec, as_of: pd.Timestamp) -> None:
+    """Rules about the spec itself, checked by the reader and by run() (so a model guess the
+    user confirms goes through them too): raises Unanswerable with the message to show."""
+    if spec.metric == "plan_vs_actual":
+        check_plan_filters(spec.filters)
+        if spec.group_by not in (None, "line_of_business"):
+            raise Unanswerable(
+                f"I can only compare to plan in total or by line of business, not by {GROUP_WORDS[spec.group_by]}."
+            )
+    if spec.metric == "pipeline" and spec.period is not None and spec.period.end < as_of:
+        raise Unanswerable(
+            f"Pipeline is a snapshot of quotes open as of {as_of:%b} {as_of.day}, {as_of.year}; "
+            "I can't show past pipeline."
+        )
+    if spec.compare_last_year and (spec.metric not in _COMPARED or spec.group_by is not None):
+        raise Unanswerable(NO_COMPARE)
+
+
 def _apply_filters(df: pd.DataFrame, filters: dict[str, str]) -> pd.DataFrame:
     for key, val in filters.items():
         df = df[df[key] == val]
@@ -126,7 +149,12 @@ def _filters_text(filters: dict[str, str]) -> str:
 
 
 def _for_text(filters: dict[str, str]) -> str:
-    return " for " + ", ".join(filters.values()) if filters else " for all policies"
+    """The filters as words (' for Energy, LATAM from renewal business'); empty when there are none."""
+    named = [v for k, v in filters.items() if k != "business_type"]
+    text = " for " + ", ".join(named) if named else ""
+    if "business_type" in filters:
+        text += f" from {filters['business_type']} business"
+    return text
 
 
 def _fmt_value(metric: str, v: float) -> str:
@@ -162,8 +190,8 @@ def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFra
     metric = spec.metric
     period = spec.period or periods.default_for(metric, as_of)
     _check_period(metric, spec.period, period, as_of)
+    check_spec(spec, as_of)
     if metric == "plan_vs_actual":
-        check_plan_filters(spec.filters)
         if period.start.year != 2026 or period.end.year != 2026:
             raise Unanswerable("The plan only covers 2026.")
     if metric == "bind_rate" and spec.group_by not in (None, "quarter"):
@@ -228,7 +256,10 @@ def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFra
         table = vals.to_frame("value")
         rows = rows[key.isin(vals.index)]
         what = PLURAL.get(gb, GROUP_WORDS[gb] + "s")
-        lead = f"Top {spec.top_n} {what}" if spec.top_n else f"{name} by {GROUP_WORDS[gb]}"
+        if spec.top_n == 1:
+            lead = f"Top {GROUP_WORDS[gb]}"
+        else:
+            lead = f"Top {spec.top_n} {what}" if spec.top_n else f"{name} by {GROUP_WORDS[gb]}"
         lead += f" by {name}" if spec.top_n else ""
         if vals.empty:
             headline = f"{lead}{for_text}, {period_text}: nothing to show."
@@ -259,10 +290,13 @@ def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFra
 
     rows = _cols(rows)
     if metric == "list_policies":
-        shown = f"Top {spec.top_n} bound policies" if spec.top_n else "Bound policies"
+        shown = {None: "Bound policies", 1: "Top bound policy"}.get(spec.top_n, f"Top {spec.top_n} bound policies")
         headline = f"{shown}{for_text}, {period_text}: {len(rows)} totalling {usd(value)}."
     elif metric == "pipeline":
-        headline = f"Open pipeline{for_text} ({period_text}) is {usd(value)} across {len(rows)} quotes."
+        if period is None:
+            headline = f"Open pipeline{for_text} (all open quotes) is {usd(value)} across {len(rows)} quotes."
+        else:
+            headline = f"Open pipeline{for_text}, quoted {period_text}: {usd(value)} across {len(rows)} quotes."
     elif metric == "renewals_due":
         headline = f"Renewals due{for_text}, {period_text}: {usd(value)} of premium across {len(rows)} policies."
     else:
@@ -280,7 +314,9 @@ def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFra
         else:
             prev = m.bind_rate(data, prior.start, prior.end)
         base["period_text"] += f"; compared with {prior.label} ({prior.start:%b %-d, %Y} – {prior.end:%b %-d, %Y})"
-        if pd.isna(prev) or prev == 0:
+        if pd.isna(value):  # no decided quotes this period: no "+nan points"
+            headline += " With nothing this period, there's nothing to compare with last year."
+        elif pd.isna(prev) or prev == 0:
             headline += " There was nothing to compare against in the same period last year."
         elif metric == "bind_rate":
             headline += f" That's {(value - prev) * 100:+.1f} points vs the same period last year ({prev:.1%})."

@@ -50,6 +50,8 @@ def test_dashboard_tiles_unchanged():
     assert tiles["Policies bound YTD"] == "402"
     assert tiles["Bound last 7 days"] == "$5.2M"
     assert tiles["Quoted, not yet bound"] == "$10.6M"
+    assert tiles["Arbol revenue YTD"] == "$4.2M"
+    assert tiles["YTD bind rate"] == "45%"
 
 
 def test_answer_shows_number_with_period_and_filters():

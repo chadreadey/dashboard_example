@@ -28,7 +28,7 @@ def test_premium_ytd_matches_dashboard():
     a = ask("premium")
     assert a.value == pytest.approx(m.gwp(df, "2026-01-01", AS_OF))
     assert a.value == pytest.approx(48_507_792, abs=1)
-    assert a.headline == "GWP for all policies, this year (Jan 1 – Oct 11, 2026), is $48.5M."
+    assert a.headline == "GWP, this year (Jan 1 – Oct 11, 2026), is $48.5M."
     assert a.policy_count == len(a.rows)
 
 
@@ -180,3 +180,44 @@ def test_bind_rate_rows_are_metrics_decided_quotes():
     a = ask("bind_rate")
     d = m.decided_quotes(df, "2026-01-01", AS_OF)
     assert set(a.rows["policy_id"]) == set(d["policy_id"])
+
+
+# --- final review: labels and the NaN bind rate ----------------------------------------
+
+
+def test_no_decided_quotes_this_period_never_renders_nan(monkeypatch):
+    real = m.bind_rate
+
+    def bind_rate(data, start, end):
+        return float("nan") if pd.Timestamp(start).year == AS_OF.year else real(data, start, end)
+
+    monkeypatch.setattr(m, "bind_rate", bind_rate)
+    a = ask("bind_rate", compare_last_year=True)
+    assert "nan" not in a.headline.lower()
+    assert "n/a (no decided quotes)" in a.headline
+
+
+def test_top_one_is_singular():
+    a = ask("premium", group_by="broker", top_n=1)
+    assert a.headline.startswith("Top broker by GWP, this year")
+    a = ask("list_policies", top_n=1)
+    assert a.headline.startswith("Top bound policy, this year")
+
+
+def test_no_filters_means_no_for_all_policies():
+    for metric in ("premium", "revenue", "policies_bound", "pipeline", "renewals_due", "list_policies"):
+        assert "for all policies" not in ask(metric).headline, metric
+
+
+def test_business_type_reads_as_business():
+    a = ask("revenue", filters={"business_type": "renewal"})
+    assert a.headline.startswith("Arbol revenue from renewal business, this year")
+    a = ask("premium", filters={"line_of_business": "Energy", "business_type": "new"})
+    assert a.headline.startswith("GWP for Energy from new business, this year")
+
+
+def test_pipeline_with_a_period_has_no_nested_brackets():
+    a = ask("pipeline", period=periods.ytd(AS_OF))
+    assert "((" not in a.headline and "))" not in a.headline
+    assert "(this year (" not in a.headline
+    assert a.headline.startswith("Open pipeline, quoted this year (Jan 1 – Oct 11, 2026): ")

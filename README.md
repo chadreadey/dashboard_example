@@ -4,10 +4,12 @@ Weekly premium dashboard for the exec team.
 
 ## Run it
 
+The project venv lives one level up, at `../.venv`; every command below uses its python.
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-streamlit run app.py
+python3 -m venv ../.venv
+../.venv/bin/python -m pip install -r requirements-dev.txt   # the app plus pytest
+../.venv/bin/python -m streamlit run app.py
 ```
 
 ## Ask a question
@@ -25,24 +27,28 @@ goes to an outside AI service. Start it before the app (the box still works with
 declines questions the rules can't read):
 
 ```bash
-# Qwen3 0.6B as a llamafile: OpenAI-compatible server on 127.0.0.1:8080
-chmod +x Qwen_Qwen3-0.6B-Q4_K_M.llamafile
-./Qwen_Qwen3-0.6B-Q4_K_M.llamafile --server --nobrowser --host 127.0.0.1 --port 8080
+# Qwen3 0.6B as a llamafile in ../models: OpenAI-compatible server on 127.0.0.1:8080
+chmod +x ../models/Qwen_Qwen3-0.6B-Q4_K_M.llamafile
+../models/Qwen_Qwen3-0.6B-Q4_K_M.llamafile --server --nobrowser --host 127.0.0.1 --port 8080
 ```
 
 ### Evaluate it
 
-`ask/eval_cases.py` holds 42 questions from the exec meetings with the query each must produce.
+`ask/eval_cases.py` holds 42 questions from the exec meetings with the query each must produce
+(`CASES`), and `ADVERSARIAL`: questions that were once answered with a wrong number (negated
+filters, places and names the data doesn't have, two breakdowns, past pipeline, comparisons on a
+breakdown). None of those may be answered.
 
 ```bash
-python scripts/eval_ask.py             # rules only; exits 1 if any answer is WRONG
-python scripts/eval_ask.py --with-llm  # also shows what the local model guesses for unreadable questions
-python -m pytest -q                    # full test suite, including the app via Streamlit's AppTest
+../.venv/bin/python scripts/eval_ask.py             # rules only; exits 1 if any answer is WRONG
+../.venv/bin/python scripts/eval_ask.py --with-llm  # also shows what the local model guesses for unreadable questions
+../.venv/bin/python -m pytest -q                    # full test suite, including the app via Streamlit's AppTest
 ```
 
 Each case prints `OK`, `MISS` (no answer where one was expected: safe, but a gap) or `WRONG` (an
-answer with the wrong query), then a summary line
-`answered N | correct N | declined/clarified N | unknown N | WRONG N`.
+answer with the wrong query, or any answer to an adversarial question), then one summary line per
+list: `eval cases: answered N | correct N | declined/clarified N | unknown N | WRONG N`, and the
+same for `adversarial cases`.
 
 ## Layout
 

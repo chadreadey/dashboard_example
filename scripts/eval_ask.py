@@ -1,4 +1,4 @@
-"""Run the rule-based reader over the evaluation cases and score it.
+"""Run the rule-based reader over the evaluation cases and the adversarial cases and score it.
 
     ../.venv/bin/python scripts/eval_ask.py              # rules only
     ../.venv/bin/python scripts/eval_ask.py --with-llm   # also ask the local model about "no_intent" unknowns
@@ -8,7 +8,10 @@ One line per case:
   MISS   no answer where an answer was expected (safe, but a gap)
   WRONG  an answer whose query differs from the expected one, or an answer where none was expected
 
-Exits 1 if any case is WRONG: a wrong number is worse than no answer.
+One summary line per list. In the adversarial list (questions once answered with a wrong
+number) no case expects an answer, so any answer is WRONG.
+
+Exits 1 if any case in either list is WRONG: a wrong number is worse than no answer.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import pandas as pd  # noqa: E402
 
 import metrics as m  # noqa: E402
 from ask import llm, periods  # noqa: E402
-from ask.eval_cases import CASES, Case  # noqa: E402
+from ask.eval_cases import ADVERSARIAL, CASES, Case  # noqa: E402
 from ask.reader import Clarify, Decline, Read, Unknown, read  # noqa: E402
 from ask.spec import QuerySpec  # noqa: E402
 from ask.vocab import Vocab  # noqa: E402
@@ -103,9 +106,19 @@ def main() -> int:
     as_of = m.as_of_date(raw)
     vocab = Vocab.from_df(df)
 
+    wrong = 0
+    for title, cases in (("eval cases", CASES), ("adversarial cases", ADVERSARIAL)):
+        print(f"== {title}")
+        wrong += _score(cases, vocab, as_of, args.with_llm, title)
+        print()
+    return 1 if wrong else 0
+
+
+def _score(cases: list[Case], vocab: Vocab, as_of: pd.Timestamp, with_llm: bool, title: str) -> int:
+    """Print one line per case and a summary line; return the number of WRONG cases."""
     counts = {"answered": 0, "correct": 0, "declined/clarified": 0, "unknown": 0, "WRONG": 0}
     guesses: list[tuple[Case, str | None]] = []
-    for i, case in enumerate(CASES, 1):
+    for i, case in enumerate(cases, 1):
         label, result, note = evaluate(case, vocab, as_of)
         kind = _kind(result)
         if kind == "answer":
@@ -116,16 +129,16 @@ def main() -> int:
             counts["correct"] += 1
         if label == "WRONG":
             counts["WRONG"] += 1
-        line = f"{label:<5} {i:>2}. {case.question!r} -> {_describe(result, as_of)}"
+        asked = f"{case.previous!r} then {case.question!r}" if case.previous else repr(case.question)
+        line = f"{label:<5} {i:>2}. {asked} -> {_describe(result, as_of)}"
         print(line + (f"  [{note}]" if note else ""))
-        if args.with_llm and isinstance(result, Unknown) and result.reason == "no_intent":
+        if with_llm and isinstance(result, Unknown) and result.reason == "no_intent":
             guess = llm.classify(case.question)
             guesses.append((case, guess))
             print(f"      model says: {guess if guess is not None else 'nothing (server down or unreadable answer)'}")
 
-    print()
-    print(" | ".join(f"{k} {v}" for k, v in counts.items()))
-    if args.with_llm:
+    print(f"{title}: " + " | ".join(f"{k} {v}" for k, v in counts.items()))
+    if with_llm:
         judged = [(c, g) for c, g in guesses if isinstance(c.expect, dict)]
         matched = sum(1 for c, g in judged if g == c.expect["metric"])
         unjudged = [g for c, g in guesses if not isinstance(c.expect, dict)]
@@ -133,7 +146,7 @@ def main() -> int:
         if unjudged:
             line += f" ({len(unjudged)} with no expected metric; model said: {', '.join(map(str, unjudged))})"
         print(line)
-    return 1 if counts["WRONG"] else 0
+    return counts["WRONG"]
 
 
 if __name__ == "__main__":

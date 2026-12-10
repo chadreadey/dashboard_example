@@ -158,3 +158,57 @@ CASES: list[Case] = [
     Case("are we on plan in LATAM", "decline"),
     Case("how much have we done with Gulf Coast Energy Tradng", "clarify"),
 ]
+
+
+# Adversarial questions from the final review: each was once answered with a wrong number.
+# None may be answered: a decline, a clarifying question, or (for a message with no
+# question in it) the model fallback the user confirms. Any answer here is WRONG.
+ADVERSARIAL: list[Case] = [
+    # a negated filter is a group left out, not that group
+    Case("non-Energy GWP", "decline"),
+    Case("GWP everything but Energy", "decline"),
+    Case("GWP for all lines but Energy", "decline"),
+    Case("GWP less Energy", "decline"),
+    Case("GWP minus Energy", "decline"),
+    Case("GWP ex Energy", "decline"),
+    Case("GWP not including Energy", "decline"),
+    Case("GWP that isn't Energy", "decline"),
+    Case("how much is not Energy", "decline"),
+    Case("GWP not from Direct", "decline"),
+    Case("and not Energy", "decline", previous="GWP in LATAM"),
+    # a place or name the data doesn't have is named back, never dropped
+    Case("premium in New York", "decline"),
+    Case("GWP this year in new york", "decline"),
+    Case("GWP in NYC", "decline"),
+    Case("premium in Texas", "decline"),
+    Case("premium in the UK", "decline"),
+    Case("premium in Britain", "decline"),
+    Case("premium in America", "decline"),
+    Case("GWP from Aon", "decline"),
+    Case("GWP for Lloyds", "decline"),
+    Case("how much did Smith underwrite", "decline"),
+    Case("GWP for Acme Corp", "decline"),
+    Case("premium for Marine", "decline"),
+    Case("GWP in Ohio and Texas", "decline"),
+    Case("which broker wrote the most in Energy vs Marine", "decline"),
+    Case("GWP Energy vs Marine", "decline"),
+    Case("top 5 brokers in Energy and Marine", "decline"),
+    # a message that adds nothing doesn't re-answer the previous question
+    Case("what's the weather", "unknown", previous="bind rate this year"),
+    Case("New York?", "decline", previous="GWP in LATAM"),
+    Case("what about Texas", "decline", previous="GWP in LATAM"),
+    Case("how are we doing in Marine", "decline", previous="GWP in LATAM"),
+    # two breakdowns: ask which
+    Case("GWP by region and broker", "clarify"),
+    # the plan is only by line of business
+    Case("plan by region", "decline"),
+    Case("plan by quarter", "decline"),
+    Case("plan for Energy by month", "decline"),
+    # pipeline is a snapshot as of the data date
+    Case("pipeline last year", "decline"),
+    Case("and the pipeline", "decline", previous="GWP in LATAM last quarter"),
+    # last-year comparison is for single totals only
+    Case("top 5 clients this year vs last year", "decline"),
+    Case("GWP by month vs last year", "decline"),
+    Case("and vs last year", "decline", previous="top clients"),
+]
