@@ -2,6 +2,8 @@ import pandas as pd
 import streamlit as st
 
 import metrics as m
+from ask.engine import Session, choose, confirm, option_label, respond
+from ask.fmt import usd
 
 st.set_page_config(page_title="Arbol Premium Dashboard", layout="wide")
 
@@ -17,12 +19,6 @@ year_start = pd.Timestamp(year=as_of.year, month=1, day=1)
 ly_start = year_start - pd.DateOffset(years=1)
 ly_as_of = as_of - pd.DateOffset(years=1)
 week_start = as_of - pd.Timedelta(days=6)
-
-
-def usd(x: float) -> str:
-    if abs(x) >= 1e6:
-        return f"${x / 1e6:,.1f}M"
-    return f"${x / 1e3:,.0f}K"
 
 
 st.title("Arbol Premium Dashboard")
@@ -74,4 +70,113 @@ st.dataframe(
 )
 
 st.divider()
-st.text_input("Ask a question about the data (coming soon)", disabled=True)
+
+# --- Ask box ------------------------------------------------------------------------
+# Every number shown here comes from the engine's run() over metrics.py; a model guess is
+# only ever shown as a question for the user to confirm, never as a number.
+
+REPHRASE = 'OK — try rephrasing, e.g. "GWP this year" or "top brokers in LATAM".'
+HISTORY = 10
+
+
+def md(text: str) -> str:
+    """Escape what Streamlit markdown would mangle: "$13.8M ... $5.2M" would render as LaTeX."""
+    return text.replace("\\", "\\\\").replace("$", "\\$").replace("*", "\\*").replace("_", "\\_")
+
+
+def ask_state():
+    if "ask" not in st.session_state:
+        st.session_state["ask"] = Session.load()
+    st.session_state.setdefault("ask_history", [])
+    st.session_state.setdefault("ask_next_id", 0)
+    return st.session_state["ask"], st.session_state["ask_history"]
+
+
+def add_exchange(question: str, resp) -> None:
+    history = st.session_state["ask_history"]
+    history.append({"id": st.session_state["ask_next_id"], "question": question, "resp": resp, "notes": []})
+    st.session_state["ask_next_id"] += 1
+    del history[:-HISTORY]
+
+
+def on_ask(question: str) -> None:
+    session, _ = ask_state()
+    add_exchange(question, respond(question, session))
+
+
+def on_choose(exchange: dict, option: str) -> None:
+    session, _ = ask_state()
+    resp = exchange["resp"]
+    exchange["notes"].append(f"You chose: {option_label(resp.field, option)}")
+    exchange["resp"] = choose(exchange["question"], resp.field, option, session, chosen=resp.chosen)
+
+
+def on_confirm(exchange: dict, yes: bool) -> None:
+    session, _ = ask_state()
+    resp = exchange["resp"]
+    exchange["notes"].append(resp.message)
+    if yes:
+        exchange["notes"].append("You confirmed.")
+        exchange["resp"] = confirm(resp.spec, session)
+    else:
+        exchange["resp"] = None  # declined by the user: nothing to show but the rephrase hint
+
+
+def show_answer(answer) -> None:
+    st.markdown(f"### {md(answer.headline)}")
+    st.caption(md(f"Period: {answer.period_text} · Filters: {answer.filters_text}"))
+    with st.expander("Where did this number come from?"):
+        st.markdown(md(answer.definition))
+        st.markdown(f"**Period:** {md(answer.period_text)}")
+        st.markdown(f"**Filters:** {md(answer.filters_text)}")
+        st.markdown(f"**Policies counted:** {answer.policy_count:,}")
+        if answer.table is not None:
+            st.dataframe(answer.table, width="stretch")
+        st.dataframe(answer.rows, hide_index=True, width="stretch")
+
+
+def show_exchange(exchange: dict, latest: bool) -> None:
+    key = f"ask-{exchange['id']}"
+    st.markdown(f"**Q:** {md(exchange['question'])}")
+    for note in exchange["notes"]:
+        st.caption(md(note))
+    resp = exchange["resp"]
+    if resp is None:
+        st.info(md(REPHRASE))
+    elif resp.kind == "answer":
+        show_answer(resp.answer)
+    elif resp.kind == "decline":
+        st.info(md(resp.message))
+        if latest:
+            for i, suggestion in enumerate(resp.options):
+                st.button(suggestion, key=f"{key}-suggest-{i}", on_click=on_ask, args=(suggestion,))
+    elif resp.kind == "clarify":
+        st.info(md(resp.message))
+        if latest and resp.options:
+            slots = st.columns(min(len(resp.options), 4))
+            for i, option in enumerate(resp.options):
+                slots[i % len(slots)].button(
+                    option_label(resp.field, option), key=f"{key}-opt-{i}", on_click=on_choose, args=(exchange, option)
+                )
+    elif resp.kind == "confirm":
+        st.info(md(resp.message))
+        if latest:
+            yes, no = st.columns(2)
+            yes.button("Yes, show me", key=f"{key}-yes", on_click=on_confirm, args=(exchange, True))
+            no.button("No", key=f"{key}-no", on_click=on_confirm, args=(exchange, False))
+
+
+st.subheader("Ask a question")
+ask_state()
+with st.form("ask_form", clear_on_submit=True):
+    question = st.text_input(
+        "Ask a question about the data",
+        key="ask_question",
+        placeholder='e.g. "how much LATAM have we done" or "top brokers this year"',
+    )
+    submitted = st.form_submit_button("Ask", key="ask_submit")
+if submitted and question.strip():
+    on_ask(question.strip())
+history = st.session_state["ask_history"]
+for n, exchange in enumerate(history):
+    show_exchange(exchange, latest=n == len(history) - 1)
