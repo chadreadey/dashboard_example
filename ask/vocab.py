@@ -62,6 +62,8 @@ class Extracted:
     conflicts: dict[str, list[str]] = field(default_factory=dict)
     # a time phrase the rules can't turn into a period ("last 6 months", "H1"); period is None
     unparsed_period: str | None = None
+    # for a period conflict: each named period's label -> (period key, Period), so a choice can apply it
+    period_options: dict[str, tuple[str, Period]] = field(default_factory=dict)
 
 
 def _words(pattern: str, flags: int = 0) -> re.Pattern:
@@ -435,9 +437,11 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     named, forecast, out_of_range, unsupported = _periods(q, as_of)
     period: Period | None = None
     period_key: str | None = None
+    period_options: dict[str, tuple[str, Period]] = {}
     distinct = {(p.start, p.end): (k, p) for k, p in named}
     if len(distinct) > 1 or period_conflicts:
         conflicts["period"] = period_conflicts + [p.label for _, p in distinct.values()]
+        period_options = {p.label: (k, p) for k, p in distinct.values()}
     elif len(distinct) == 1:
         period_key, period = next(iter(distinct.values()))
 
@@ -492,4 +496,5 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         period_key=period_key,
         conflicts=conflicts,
         unparsed_period=unparsed_period,
+        period_options=period_options,
     )

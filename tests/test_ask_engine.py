@@ -1,13 +1,23 @@
 from dataclasses import replace
 
+import pandas as pd
 import pytest
 
 from ask import periods
 import ask.engine
-from ask.engine import GENERIC_DECLINE, REASON_DECLINES, Session, confirm, respond
+from ask.engine import (
+    CHOICE_DECLINE,
+    GENERIC_DECLINE,
+    REASON_DECLINES,
+    Session,
+    choose,
+    confirm,
+    option_label,
+    respond,
+)
 from ask.queries import Unanswerable, check_plan_filters
 from ask.reader import Unknown
-from ask.spec import QuerySpec
+from ask.spec import METRICS, QuerySpec
 
 _BASE = Session.load()
 
@@ -237,3 +247,166 @@ def test_guess_that_cannot_be_answered_is_never_offered():
     assert resp.kind == "decline"
     assert resp.message.startswith("Renewals look forward from Oct 11, 2026.")
     assert resp.spec is None
+
+
+# --- choose: resolving a clarifying question ---------------------------------------
+
+
+def _clarified(question, field, s):
+    resp = respond(question, s)
+    assert resp.kind == "clarify" and resp.field == field, resp
+    return resp
+
+
+def test_choose_client_sets_that_exact_client():
+    s = session()
+    q = "how much have we done with Gulf Coast?"
+    resp = _clarified(q, "client_name", s)
+    assert "Gulf Coast Energy Trading" in resp.options
+    done = choose(q, "client_name", "Gulf Coast Energy Trading", s)
+    assert done.kind == "answer"
+    assert done.spec.filters == {"client_name": "Gulf Coast Energy Trading"}
+    assert done.spec.metric == "premium"
+    assert s.previous is done.spec
+
+
+def test_choose_region_conflict_sets_the_region():
+    s = session()
+    q = "premium in LATAM and APAC"
+    _clarified(q, "region", s)
+    done = choose(q, "region", "LATAM", s)
+    assert done.kind == "answer"
+    assert done.spec.filters == {"region": "LATAM"}
+    assert done.answer.value == pytest.approx(13_780_925, abs=1)
+
+
+def test_choose_line_of_business_conflict():
+    s = session()
+    q = "how much in energy and agriculture"
+    _clarified(q, "line_of_business", s)
+    done = choose(q, "line_of_business", "Energy", s)
+    assert done.kind == "answer"
+    assert done.spec.filters == {"line_of_business": "Energy"}
+
+
+def test_choose_all_caps_us():
+    s = session()
+    q = "HOW MUCH US PREMIUM"
+    _clarified(q, "region", s)
+    done = choose(q, "region", "US", s)
+    assert done.kind == "answer"
+    assert done.spec.filters == {"region": "US"}
+
+
+def test_choose_period_applies_that_period():
+    s = session()
+    q = "premium in Q2 and Q3"
+    resp = _clarified(q, "period", s)
+    q3 = next(o for o in resp.options if o.startswith("Q3"))
+    done = choose(q, "period", q3, s)
+    assert done.kind == "answer"
+    assert done.spec.period.start == pd.Timestamp("2026-07-01")
+    assert done.spec.period.end == pd.Timestamp("2026-09-30")
+
+
+def test_choose_period_for_renewals_still_looks_forward():
+    s = session()
+    q = "renewals due in Q4 and Q3"
+    resp = _clarified(q, "period", s)
+    q4 = next(o for o in resp.options if o.startswith("Q4"))
+    done = choose(q, "period", q4, s)
+    assert done.kind == "answer"
+    assert done.spec.period.start == pd.Timestamp("2026-10-12")
+    assert done.spec.period.end == pd.Timestamp("2026-12-31")
+
+
+def test_choose_comparison_period_option_declines():
+    s = session()
+    q = "premium in 2026 vs 2024"
+    _clarified(q, "period", s)
+    done = choose(q, "period", "vs 2024", s)
+    assert done.kind == "decline"
+    assert done.message == CHOICE_DECLINE
+    assert s.previous is None
+
+
+def test_choose_metric():
+    s = session()
+    q = "revenue and premium this year"
+    _clarified(q, "metric", s)
+    done = choose(q, "metric", "revenue", s)
+    assert done.kind == "answer"
+    assert done.spec.metric == "revenue"
+
+
+def test_choose_metric_for_net_premium():
+    s = session()
+    q = "how much net premium this year"
+    _clarified(q, "metric", s)
+    done = choose(q, "metric", "revenue", s)
+    assert done.kind == "answer"
+    assert done.spec.metric == "revenue"
+
+
+def test_choose_group_by():
+    s = session()
+    q = "top clients and brokers this year"
+    _clarified(q, "group_by", s)
+    done = choose(q, "group_by", "broker", s)
+    assert done.kind == "answer"
+    assert done.spec.group_by == "broker"
+    assert done.spec.top_n == 10
+
+
+def test_choose_rejects_an_option_that_was_not_offered():
+    s = session()
+    q = "premium in LATAM and APAC"
+    _clarified(q, "region", s)
+    for field, option in [("region", "EMEA"), ("client_name", "Gulf Coast Power"), ("metric", "premium")]:
+        done = choose(q, field, option, s)
+        assert done.kind == "decline", (field, option)
+        assert done.message == CHOICE_DECLINE
+    assert s.previous is None
+
+
+def test_choose_unanswerable_declines_and_keeps_previous():
+    s = session()
+    respond("what's GWP YTD", s)
+    before = s.previous
+    q = "are we on plan in LATAM and APAC"
+    resp = respond(q, s)
+    assert resp.kind == "clarify" and resp.field == "region"
+    done = choose(q, "region", "LATAM", s)
+    assert done.kind == "decline"
+    assert s.previous is before
+
+
+def test_choose_without_a_metric_goes_to_the_model_and_needs_confirmation():
+    s = session("premium")
+    q = "tell me about Gulf Coast"
+    _clarified(q, "client_name", s)
+    done = choose(q, "client_name", "Gulf Coast Power", s)
+    assert done.kind == "confirm"
+    assert done.spec.filters == {"client_name": "Gulf Coast Power"}
+    assert s.previous is None
+
+
+def test_choose_chains_a_second_clarification():
+    s = session()
+    q = "how much have we done with Gulf Coast in LATAM and APAC"
+    _clarified(q, "client_name", s)
+    second = choose(q, "client_name", "Gulf Coast Power", s)
+    assert second.kind == "clarify" and second.field == "region"
+    assert second.chosen == {"client_name": "Gulf Coast Power"}
+    done = choose(q, "region", "LATAM", s, chosen=second.chosen)
+    assert done.kind == "answer"
+    assert done.spec.filters == {"client_name": "Gulf Coast Power", "region": "LATAM"}
+
+
+def test_option_labels_are_readable():
+    assert option_label("group_by", "client_name") == "client"
+    assert option_label("group_by", "line_of_business") == "line of business"
+    assert option_label("metric", "plan_vs_actual") == "plan vs actual"
+    assert option_label("region", "LATAM") == "LATAM"
+    for metric in METRICS:
+        assert "_" not in option_label("metric", metric)

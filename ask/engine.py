@@ -18,12 +18,13 @@ import pandas as pd
 import metrics as m
 from ask import llm, periods
 from ask.queries import FIELD_WORDS, GROUP_WORDS, Answer, Unanswerable, run
-from ask.reader import Clarify, Decline, Read, Unknown, _period, read
+from ask.reader import CHOICE_NOT_APPLIED, Clarify, Decline, Read, Result, Unknown, _period, read
 from ask.spec import QuerySpec
 from ask.vocab import Extracted, Vocab
 
 BLANK = "Type a question about premium, revenue, bind rate, pipeline, plan or renewals."
 UNSUPPORTED = "I can't answer that from this data."
+CHOICE_DECLINE = CHOICE_NOT_APPLIED
 GENERIC_DECLINE = 'I couldn\'t read that question. Try something like "GWP this year" or "biggest clients in APAC".'
 
 # Shapes the reader names because no metric answers them: declined, never guessed.
@@ -52,6 +53,28 @@ _METRIC_WORDS = {
 }
 
 
+# Readable names for clarify options and fields, so no raw key ("plan_vs_actual") reaches the screen.
+METRIC_LABELS = {
+    "premium": "written premium (GWP)",
+    "revenue": "Arbol revenue",
+    "policies_bound": "number of policies bound",
+    "list_policies": "list of bound policies",
+    "bind_rate": "bind rate",
+    "pipeline": "open pipeline",
+    "renewals_due": "renewals due",
+    "plan_vs_actual": "plan vs actual",
+}
+
+
+def option_label(field: str | None, option: str) -> str:
+    """How a clarify option is shown: metric and breakdown keys in words, data values as they are."""
+    if field == "metric":
+        return METRIC_LABELS.get(option, option.replace("_", " "))
+    if field == "group_by":
+        return GROUP_WORDS.get(option, option.replace("_", " "))
+    return option
+
+
 @dataclass
 class Session:
     df: pd.DataFrame
@@ -76,6 +99,8 @@ class Response:
     answer: Answer | None = None
     options: list[str] = dataclasses.field(default_factory=list)
     field: str | None = None  # for a clarify: what the options are values of ("region", "metric", ...)
+    # for a clarify reached through choose(): the choices already made, to pass back with the next one
+    chosen: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _run(spec: QuerySpec, session: Session) -> Response:
@@ -135,6 +160,31 @@ def respond(question: str, session: Session) -> Response:
     if not question.strip():
         return Response("decline", BLANK)
     result = read(question, session.vocab, session.as_of, session.previous)
+    return _handle(question, result, session)
+
+
+def choose(
+    question: str, field: str, option: str, session: Session, chosen: dict[str, str] | None = None
+) -> Response:
+    """Answer a clarifying question: re-read `question` with `field` forced to `option`.
+
+    The option must be one the reader offered for that field (given the earlier `chosen`
+    answers); anything else declines. The result goes through the same path as respond():
+    answers run, Unanswerable declines, a model guess still needs confirming.
+    """
+    chosen = dict(chosen or {})
+    asked = read(question, session.vocab, session.as_of, session.previous, chosen)
+    if not (isinstance(asked, Clarify) and asked.field == field and option in asked.options):
+        return Response("decline", CHOICE_DECLINE)
+    chosen[field] = option
+    result = read(question, session.vocab, session.as_of, session.previous, chosen)
+    response = _handle(question, result, session)
+    if response.kind == "clarify":
+        response.chosen = chosen
+    return response
+
+
+def _handle(question: str, result: Result, session: Session) -> Response:
     if isinstance(result, Read):
         return _run(result.spec, session)
     if isinstance(result, Decline):

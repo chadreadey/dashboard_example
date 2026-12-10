@@ -14,8 +14,8 @@ import pandas as pd
 
 from ask import periods
 from ask.queries import FIELD_WORDS, Unanswerable, check_plan_filters
-from ask.spec import QuerySpec
-from ask.vocab import _GROUP_BY, Extracted, Vocab, extract
+from ask.spec import FILTER_FIELDS, QuerySpec
+from ask.vocab import _GROUP_BY, _TOP_WORD, Extracted, Vocab, extract
 
 
 @dataclass
@@ -72,6 +72,7 @@ WHY_SUGGESTIONS = [
     "what's sitting in pipeline for {line}",
     "{line} bind rate this year vs last year",
 ]
+CHOICE_NOT_APPLIED = "I couldn't apply that choice. Try asking again with it spelled out."
 UNPARSED_PERIOD = "I can't read that time period — try 'this year', 'last quarter', 'Q3 2025' or 'last 30 days'."
 
 # Each row names a metric. Exactly one metric must match; two or more ask which was meant.
@@ -233,8 +234,46 @@ def _followup(previous: QuerySpec, e: Extracted, as_of: pd.Timestamp) -> QuerySp
     )
 
 
-def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec | None = None) -> Result:
+def _apply_choices(e: Extracted, choices: dict[str, str]) -> Extracted | None:
+    """Settle the clarifying questions the user answered: each choice must be one of the values
+    the extraction itself found ambiguous, else None (the choice can't be applied safely)."""
+    e = replace(e, filters=dict(e.filters), conflicts=dict(e.conflicts))
+    for fld, option in choices.items():
+        if fld == "metric":
+            continue  # applied in read(), where metrics are matched
+        if fld == "client_name" and option in e.client_candidates:
+            e.filters["client_name"], e.client_candidates = option, []
+        elif fld == "period" and "period" in e.conflicts and option in e.period_options:
+            e.period_key, e.period = e.period_options[option]
+            del e.conflicts["period"]
+        elif fld == "group_by" and option in e.conflicts.get("group_by", []):
+            e.group_by = option
+            del e.conflicts["group_by"]
+            if e.top_n is None and option in ("client_name", "broker") and _TOP_WORD.search(e.text):
+                e.top_n = 10  # the same rule extract() applies to "top clients" / "biggest brokers"
+        elif fld in FILTER_FIELDS and option in e.conflicts.get(fld, []):
+            e.filters[fld] = option
+            del e.conflicts[fld]
+        else:
+            return None
+    return e
+
+
+def read(
+    question: str,
+    vocab: Vocab,
+    as_of: pd.Timestamp,
+    previous: QuerySpec | None = None,
+    choices: dict[str, str] | None = None,
+) -> Result:
+    """`choices` answers earlier clarifying questions about this question (field -> chosen value)."""
+    choices = choices or {}
     e = extract(question, vocab, as_of)
+    if choices:
+        chosen = _apply_choices(e, choices)
+        if chosen is None:
+            return Decline(CHOICE_NOT_APPLIED, [])
+        e = chosen
     if declined := _decline(e, question):
         return declined
     which = _WHICH_FIELD.search(e.text)
@@ -244,11 +283,17 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
     if clarify := _clarify(e):
         return clarify
 
-    if _NET_PREMIUM.search(e.text):
+    net_premium = bool(_NET_PREMIUM.search(e.text))
+    if net_premium and "metric" not in choices:
         return Clarify(NET_PREMIUM, ["premium", "revenue"], "metric")
     metrics = _metrics(e)
     if shape := _unanswerable_shape(e, metrics):
         return Unknown(e, shape)
+    if "metric" in choices:
+        offered = ["premium", "revenue"] if net_premium else metrics
+        if len(offered) < 2 or choices["metric"] not in offered:
+            return Decline(CHOICE_NOT_APPLIED, [])
+        metrics = [choices["metric"]]
     if len(metrics) > 1:
         return Clarify("Which did you mean?", metrics, "metric")
 
