@@ -409,9 +409,13 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     candidates = [] if "client_name" in found.values else _client_candidates(q, vocab)
 
     # (5) regions, countries, lines of business, business type. An all-caps question
-    # can't tell "US" from "us", so the case-sensitive match is skipped there.
-    if not question.isupper() and q.take(_US_CASE_SENSITIVE, case_sensitive=True):
-        found.add("region", "US")
+    # can't tell "US" from "us": that "US" is reported as a region conflict, never dropped.
+    caps_us = False
+    if q.take(_US_CASE_SENSITIVE, case_sensitive=True):
+        if question.isupper():
+            caps_us = True
+        else:
+            found.add("region", "US")
     _match_names(q, found, "region", _REGION_SYNONYMS)
     _match_names(q, found, "country", {c.lower(): c for c in vocab.countries})
     lobs = {k: v for k, v in _LOB_SYNONYMS.items() if v in vocab.lobs} | {lob.lower(): lob for lob in vocab.lobs}
@@ -421,6 +425,11 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
             found.add("business_type", value)
 
     filters, conflicts = found.resolve()
+    if caps_us:
+        regions = found.values.get("region", [])
+        if regions != ["US"]:  # "USA"/"united states" elsewhere already settle it
+            filters.pop("region", None)
+            conflicts["region"] = list(dict.fromkeys(regions + ["US"]))
 
     # (6) periods.
     named, forecast, out_of_range, unsupported = _periods(q, as_of)

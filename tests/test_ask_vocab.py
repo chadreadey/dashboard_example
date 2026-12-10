@@ -310,8 +310,16 @@ def test_by_month_grouping_is_not_unparsed():
     assert e.group_by == "month" and e.unparsed_period is None
 
 
-def test_all_caps_question_does_not_read_us_as_region():
-    assert ex("WHO'S SENDING US THE MOST BUSINESS").filters == {}
+@pytest.mark.parametrize("q", ["PREMIUM IN THE US", "WHO'S SENDING US THE MOST BUSINESS"])
+def test_all_caps_us_is_region_conflict_not_dropped(q):
+    e = ex(q)
+    assert "region" not in e.filters
+    assert e.conflicts["region"] == ["US"]
+
+
+def test_mixed_case_us_unchanged():
+    e = ex("how much US premium")
+    assert e.filters == {"region": "US"} and e.conflicts == {}
 
 
 def test_eval_cases_extract_cleanly():
