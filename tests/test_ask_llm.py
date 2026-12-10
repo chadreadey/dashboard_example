@@ -69,9 +69,48 @@ def test_sends_grammar_and_no_think(monkeypatch):
     assert got["temperature"] == 0 and got["max_tokens"] == 10 and got["model"] == "local"
 
 
-def test_grammar_lists_every_metric():
-    for m in (*METRICS, "unsupported"):
-        assert f'"{m}"' in GRAMMAR
+def test_grammar_is_exactly_the_metrics_plus_unsupported():
+    alternatives = GRAMMAR.removeprefix("root ::= ").split(" | ")
+    assert {a.strip('"') for a in alternatives} == {*METRICS, "unsupported"}
+    assert all(a.startswith('"') and a.endswith('"') for a in alternatives)
+
+
+def test_generic_exception_is_none(monkeypatch):
+    _fake(monkeypatch, error=RuntimeError("boom"))
+    assert classify("x") is None
+
+
+def test_value_error_is_none(monkeypatch):
+    _fake(monkeypatch, error=ValueError("bad"))
+    assert classify("x") is None
+
+
+def test_choices_none_is_none(monkeypatch):
+    monkeypatch.setattr(
+        "openai.resources.chat.completions.Completions.create", lambda self, **kw: SimpleNamespace(choices=None)
+    )
+    assert classify("x") is None
+
+
+def test_empty_choices_is_none(monkeypatch):
+    monkeypatch.setattr(
+        "openai.resources.chat.completions.Completions.create", lambda self, **kw: SimpleNamespace(choices=[])
+    )
+    assert classify("x") is None
+
+
+def test_non_string_content_is_none(monkeypatch):
+    _fake(monkeypatch, 123)
+    assert classify("x") is None
+    _fake(monkeypatch, None)
+    assert classify("x") is None
+
+
+def test_server_error_status_is_none(monkeypatch):
+    httpx2 = pytest.importorskip("httpx2")  # the client library openai 3.x is built on
+    resp = httpx2.Response(500, request=httpx2.Request("POST", "http://127.0.0.1:8080/v1/chat/completions"))
+    _fake(monkeypatch, error=openai.InternalServerError("oops", response=resp, body=None))
+    assert classify("x") is None
 
 
 def test_client_is_local_only():

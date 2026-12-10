@@ -34,7 +34,7 @@ _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 def classify(question: str, base_url: str = DEFAULT_BASE_URL, timeout: float = 10.0) -> str | None:
     """One of METRICS or "unsupported"; None when the server is down, slow, or answers off-list."""
-    try:
+    try:  # a guess is optional: whatever goes wrong (transport, status, malformed reply), there is no guess
         client = openai.OpenAI(base_url=base_url, api_key="local", timeout=timeout, max_retries=0)
         resp = client.chat.completions.create(
             model="local",
@@ -46,8 +46,10 @@ def classify(question: str, base_url: str = DEFAULT_BASE_URL, timeout: float = 1
             ],
             extra_body={"grammar": GRAMMAR},
         )
-        content = resp.choices[0].message.content or ""
-    except (openai.OpenAIError, IndexError, AttributeError):
+        content = resp.choices[0].message.content
+        if not isinstance(content, str):
+            return None
+        answer = _THINK.sub("", content).strip()
+    except Exception:
         return None
-    answer = _THINK.sub("", content).strip()
     return answer if answer in _CHOICES else None
