@@ -346,7 +346,7 @@ def test_bind_rate_may_be_a_percentage():
     "question, options",
     [
         ("revenue from renewals", ["renewals_due", "revenue"]),
-        ("which policies are expiring this quarter", ["renewals_due", "list_policies"]),
+        ("revenue in pipeline", ["pipeline", "revenue"]),
         ("premium in pipeline", ["pipeline", "premium"]),
     ],
 )
@@ -422,3 +422,21 @@ def test_renewals_in_current_named_period_look_forward(question, build):
     assert isinstance(result, Read)
     assert result.spec.metric == "renewals_due"
     assert result.spec.period == build(AS_OF)
+
+
+# --- list words defer to renewals and pipeline, like "how many" ---------------------
+
+
+@pytest.mark.parametrize(
+    "question, metric",
+    [
+        ("which policies are up for renewal", "renewals_due"),
+        ("list renewals", "renewals_due"),
+        ("list open quotes", "pipeline"),
+        ("which policies did we bind last month", "list_policies"),
+    ],
+)
+def test_list_words_defer_to_renewals_and_pipeline(question, metric):
+    result = r(question)
+    assert isinstance(result, Read)
+    assert result.spec.metric == metric

@@ -86,6 +86,8 @@ _GENERIC_PREMIUM = _words(r"how much|where are we|done|business|sent us|clients|
 _TOP_ONE_ITEM = _words(r"deal|policy|policies")
 # "how many" counts; these metrics' answers include a count, so it defers to them.
 _COUNTED = ("pipeline", "renewals_due")
+# List words ask for the rows, not a metric; pipeline and renewals answers list their rows too.
+_LIST_WORDS = re.compile(r"which policies|list")
 # "how many" must be followed, within three words, by something these metrics count.
 _HOW_MANY = re.compile(r"\bhow many\b((?:\W+\w[\w']*){0,3})")
 _COUNT_NOUNS = {"policies", "policy", "deals", "deal", "bound", "business", "open", "quotes", "renewals", "renewal"}
@@ -159,6 +161,8 @@ def _metrics(e: Extracted) -> list[str]:
     found = {m for _, _, m in spans}
     if found & set(_COUNTED):
         found.discard("policies_bound")
+        if all(_LIST_WORDS.fullmatch(e.text[s:t]) for s, t, m in spans if m == "list_policies"):
+            found.discard("list_policies")
     if not found and _GENERIC_PREMIUM.search(e.text):
         found.add("premium")
     return [m for _, m in _INTENTS if m in found]
