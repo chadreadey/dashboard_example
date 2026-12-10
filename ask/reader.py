@@ -105,6 +105,31 @@ NET_PREMIUM = "Net premium isn't in this data. Did you mean written premium or A
 # A message starting with one of these continues the previous question even when it has its own intent.
 _CONTINUATION = re.compile(r"(?:and|what about|how about|vs|versus|compared to|same for|what if)\b")
 
+# "which broker ..." asks for one member of a field: with a ranking word it is the top 1 by
+# that field; without one it is a lookup the metrics can't answer, never a total.
+_WHICH_FIELD = re.compile(
+    r"\b(?:which|who|what)(?:\W+\w[\w']*){0,3}?\W+"
+    r"(broker|client|customer|region|country|line of business|line|lob|product|underwriter)\b"
+)
+_WHICH_FIELDS = {
+    "broker": "broker",
+    "client": "client_name",
+    "customer": "client_name",
+    "region": "region",
+    "country": "country",
+    "line of business": "line_of_business",
+    "line": "line_of_business",
+    "lob": "line_of_business",
+    "product": "line_of_business",
+    "underwriter": "underwriter",
+}
+_RANKING = _words(r"most|biggest|largest|top|highest|best")
+# Metrics a ranking by field can answer (sums and counts per group).
+_RANKABLE = ("premium", "revenue", "policies_bound", "pipeline", "renewals_due")
+# Rankings sort by the metric's premium/value, so "most deals/quotes/renewals" (a count) isn't ranked.
+# With no metric named, a ranking means premium.
+_COUNT_THINGS = _words(r"deals?|polic(?:y|ies)|quotes?|renewals?")
+
 # Renewals look forward: "renewals due this quarter" means the rest of it, not the part already past.
 _FORWARD = {
     "this_month": periods.rest_of_month,
@@ -208,6 +233,10 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
     e = extract(question, vocab, as_of)
     if declined := _decline(e, question):
         return declined
+    which = _WHICH_FIELD.search(e.text)
+    ranking = bool(which and _RANKING.search(e.text))
+    if which and not ranking and e.group_by is None:
+        return Unknown(e)  # "which broker handles X": a lookup, not a number
     if clarify := _clarify(e):
         return clarify
 
@@ -220,13 +249,21 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
         return Clarify("Which did you mean?", metrics, "metric")
 
     metric = metrics[0] if metrics else None
+    group_by, top_n = e.group_by, e.top_n
+    if ranking:
+        field = _WHICH_FIELDS[which.group(1)]
+        if metric is None:
+            metric = "premium"
+        if metric not in _RANKABLE or group_by not in (None, field) or _COUNT_THINGS.search(e.text):
+            return Unknown(e)
+        group_by, top_n = field, top_n or 1
     if metric is not None:
         spec = QuerySpec(
             metric,
             period=_period(metric, e, as_of),
             filters=dict(e.filters),
-            group_by=e.group_by,
-            top_n=e.top_n,
+            group_by=group_by,
+            top_n=top_n,
             compare_last_year=e.compare_last_year,
         )
         followup = previous is not None and bool(_CONTINUATION.match(question.strip().lower()))

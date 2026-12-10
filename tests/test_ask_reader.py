@@ -440,3 +440,53 @@ def test_list_words_defer_to_renewals_and_pipeline(question, metric):
     result = r(question)
     assert isinstance(result, Read)
     assert result.spec.metric == metric
+
+
+# --- "which <field> ... most" ranks; never a total --------------------------------
+
+
+@pytest.mark.parametrize(
+    "question, metric, group_by",
+    [
+        ("which broker has the most business", "premium", "broker"),
+        ("which client is the biggest this year", "premium", "client_name"),
+        ("which underwriter wrote the most", "premium", "underwriter"),
+        ("which region wrote the most premium", "premium", "region"),
+        ("which line of business is the biggest", "premium", "line_of_business"),
+        ("what country has the highest premium", "premium", "country"),
+        ("which broker earns us the most revenue", "revenue", "broker"),
+    ],
+)
+def test_which_field_with_ranking_word_ranks(question, metric, group_by):
+    result = r(question)
+    assert isinstance(result, Read), result
+    assert (result.spec.metric, result.spec.group_by, result.spec.top_n) == (metric, group_by, 1)
+
+
+def test_which_client_biggest_this_year_keeps_period():
+    result = r("which client is the biggest this year")
+    assert result.spec.period == periods.ytd(AS_OF)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "which broker handles Tidewater",
+        "which region is Energy in",
+        "which broker sent the most deals",  # a count, not premium: not guessed
+        "which client had the biggest deal",  # a policy list, not a ranking of clients
+        "which region has the most open quotes",  # rankings sort by premium; "most quotes" is a count
+    ],
+)
+def test_which_field_without_a_ranking_it_can_answer_is_unknown(question):
+    assert isinstance(r(question), Unknown)
+
+
+@pytest.mark.parametrize(
+    "question, group_by",
+    [("which brokers send us the most", "broker"), ("which clients are the biggest", "client_name")],
+)
+def test_plural_which_field_still_groups(question, group_by):
+    result = r(question)
+    assert isinstance(result, Read)
+    assert result.spec.group_by == group_by
