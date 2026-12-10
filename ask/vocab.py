@@ -60,6 +60,8 @@ class Extracted:
     period_key: str | None = None
     # field -> distinct values named in one question; that filter is left unset
     conflicts: dict[str, list[str]] = field(default_factory=dict)
+    # a time phrase the rules can't turn into a period ("last 6 months", "H1"); period is None
+    unparsed_period: str | None = None
 
 
 def _words(pattern: str, flags: int = 0) -> re.Pattern:
@@ -103,17 +105,31 @@ _BUSINESS_TYPE = [
     (_words(r"new\s+business"), "new"),
     (_words(r"renewal\s+(?:business|premium)"), "renewal"),
 ]
+_YEAR = r"(20\d\d)"
+# group 1: a named year ("vs 2025"); comparison is only last year, any other year is a period conflict
 _COMPARISON = _words(
-    r"vs\.?\s+last\s+year|versus\s+last\s+year|compared\s+to\s+last\s+year|vs\.?\s+ly|yoy|year\s+over\s+year"
+    r"(?:vs\.?|versus|compar(?:e|ed|ing)\s+(?:to|with)|against|relative\s+to)\s+(?:the\s+same\s+period\s+)?"
+    rf"(?:last\s+year|ly|{_YEAR})|yoy|year\s+over\s+year"
 )
+# "direct written premium" is the insurance metric, not the Direct broker
+_NOT_DIRECT_WRITTEN = r"(?!\s+(?:written|premium\s+written))"
 
-# Words that never make a client-name run on their own.
+# Words that never make a client-name reference on their own: stop words, and words the
+# period, group, comparison and metric rules use.
 _STOP = set(
     "a an the of and or with for in on at to from by per about we us our you your i me my it "
     "how much many what what's whats who who's which is are was were be been do did does done "
-    "have has had this that these those last next past year month quarter week days ytd "
-    "premium business policies policy deals deal clients client brokers broker total".split()
+    "have has had this that these those last next past year years month months quarter quarters "
+    "week weeks day days half h1 h2 first second ytd ever time trend better worse getting over rest end "
+    "before after since during ago today vs versus compare compared comparing against relative ly yoy "
+    "region regions country countries line lines lob product products type underwriter underwriters "
+    "premium gwp revenue business policies policy deals deal clients client customers customer brokers "
+    "broker plan pipeline renewals renewal renew renews quotes quote rate bind bound written write wrote "
+    "closed open budget gross net actual arbol loss ratio claims sitting coming up sending sent sends "
+    "tracking behind far ahead most top biggest largest show give tell list total new same thing just ok "
+    "so why where when there".split()
 )
+_STOP |= {m.lower() for m in pd.date_range("2024-01-01", periods=12, freq="MS").strftime("%B")}
 _IGNORE = _STOP | {w for k in _REGION_SYNONYMS for w in k.split()} | {w for k in _LOB_SYNONYMS for w in k.split()}
 _TOKEN = re.compile(r"[a-z0-9]+(?:[-'][a-z0-9]+)*|&")
 
@@ -125,7 +141,6 @@ _MONTHS = {
     "sep": 9, "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
 }  # fmt: skip
 _MONTH_NAMES = "|".join(sorted(_MONTHS, key=len, reverse=True))
-_YEAR = r"(20\d\d)"
 _FORECAST = _words(r"next\s+(?:month|quarter|year)|will\s+we|forecast(?:s|ed|ing)?")
 _TREND = _words(r"getting\s+(?:better|worse)(?:\s+or\s+(?:better|worse))?|trend(?:s|ing)?|over\s+time")
 
@@ -136,6 +151,20 @@ _NUMBER_WORDS = {
         "sixteen seventeen eighteen nineteen twenty".split()
     )
 }
+_N = rf"(\d+|{'|'.join(_NUMBER_WORDS)})"
+# Recognised as time periods, but not ones the queries support: reported, never guessed.
+_UNSUPPORTED_PERIOD = _words(
+    rf"(?:last|past|next)\s+{_N}\s+(?:months?|quarters?|years?)|h[12](?:\s+{_YEAR})?"
+    rf"|(?:first|second|1st|2nd)\s+half(?:\s+of(?:\s+(?:the|this|last)\s+year|\s+{_YEAR})|\s+{_YEAR})?"
+)
+# Any of these left over after every rule ran means a time phrase nobody read.
+_TIME_WORD = _words(r"days?|weeks?|months?|quarters?|years?|half|h1|h2")
+
+
+def _num(s: str) -> int:
+    return int(s) if s.isdigit() else _NUMBER_WORDS[s]
+
+
 _GROUP_BY = _words(
     r"(?:by|per)\s+(?:the\s+)?(regions?|countr(?:y|ies)|lines?\s+of\s+business|lobs?|lines?|products?|brokers?"
     r"|clients?|customers?|underwriters?|business\s+type|months?|quarters?)"
@@ -183,6 +212,13 @@ class _Question:
         self.orig = list(q)
         self.lower = [c.lower() if len(c.lower()) == 1 else c for c in q]
         self.text = list(self.lower)
+        self.full = "".join(self.lower)  # never consumed; for quoting phrases back
+
+    def phrase_around(self, pos: int) -> str:
+        """The word at `pos` with up to two words before and one after."""
+        words = list(re.finditer(r"\S+", self.full))
+        i = next(k for k, w in enumerate(words) if w.start() <= pos < w.end())
+        return " ".join(w.group() for w in words[max(0, i - 2) : i + 2]).strip("?.,!;:")
 
     def consume(self, start: int, end: int, remove: bool = False) -> None:
         for i in range(start, end):
@@ -225,15 +261,20 @@ def _match_names(q: _Question, found: _Found, fld: str, names: dict[str, str], r
             found.add(fld, names[phrase])
 
 
-def _client_candidates(q: _Question, clients: list[str]) -> list[str]:
-    """Clients containing any run of >=2 adjacent question words, except runs of only
-    stop / region / line-of-business words. Matched runs are consumed so their words
+def _client_candidates(q: _Question, vocab: Vocab) -> list[str]:
+    """Clients containing any run of adjacent question words, except runs made only of
+    words other rules own (stop, region, country, line, broker, underwriter, period, group,
+    metric words). Single words count only when not part of a matched longer run ("gulf"
+    in "Gulf Coast" adds nothing beyond the run). Matched words are consumed so they
     don't also become filters (the "energy" in "energy trading" is not a line)."""
+    ignore = set(_IGNORE)
+    for name in vocab.countries + vocab.brokers + vocab.underwriters:
+        ignore |= set(_TOKEN.findall(name.lower()))
     ngrams: dict[tuple[str, ...], set[str]] = {}
-    for client in clients:
+    for client in vocab.clients:
         toks = _TOKEN.findall(client.lower())
         for i in range(len(toks)):
-            for j in range(i + 2, len(toks) + 1):
+            for j in range(i + 1, len(toks) + 1):
                 ngrams.setdefault(tuple(toks[i:j]), set()).add(client)
 
     source = "".join(q.lower)
@@ -249,23 +290,30 @@ def _client_candidates(q: _Question, clients: list[str]) -> list[str]:
     spans: list[tuple[int, int]] = []
     for seg in segments:
         words = [mt.group() for mt in seg]
+        in_run = [False] * len(words)
         for i in range(len(words)):
             for j in range(i + 2, len(words) + 1):
                 run = tuple(words[i:j])
-                if all(w in _IGNORE for w in run):
+                if all(w in ignore for w in run):
                     continue
                 if run in ngrams:
                     found |= ngrams[run]
                     spans.append((seg[i].start(), seg[j - 1].end()))
+                    in_run[i:j] = [True] * (j - i)
+        for i, w in enumerate(words):
+            if not in_run[i] and w not in ignore and (w,) in ngrams:
+                found |= ngrams[(w,)]
+                spans.append(seg[i].span())
     for start, end in spans:
         q.consume(start, end)
     return sorted(found)
 
 
-def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]], bool, bool]:
-    """Return (named periods, forecast, out_of_range)."""
+def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]], bool, bool, list[str]]:
+    """Return (named periods, forecast, out_of_range, unsupported period phrases)."""
     found: list[tuple[str, Period]] = []
     state = {"forecast": False, "out_of_range": False}
+    unsupported = [mt.group() for mt in q.take(_UNSUPPORTED_PERIOD)]
 
     def named(key: str, build: Callable[[], Period], year: int | None = None) -> None:
         if year is not None and year < periods.DATA_START.year:
@@ -288,6 +336,7 @@ def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]
         ("rest_of_quarter", r"rest\s+of\s+(?:the|this)\s+quarter", lambda: periods.rest_of_quarter(as_of)),
         ("rest_of_month", r"rest\s+of\s+(?:the|this)\s+month", lambda: periods.rest_of_month(as_of)),
         ("last_days", r"(?:last|past|this)\s+week", lambda: periods.last_days(as_of, 7)),
+        ("next_days", r"next\s+week", lambda: periods.next_days(as_of, 7)),
         ("this_month", r"this\s+month", lambda: periods.this_month(as_of)),
         ("last_month", r"last\s+month", lambda: periods.last_month(as_of)),
         ("this_quarter", r"this\s+quarter", lambda: periods.this_quarter(as_of)),
@@ -300,10 +349,13 @@ def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]
         if q.take(_words(pattern)):
             named(key, build)
 
-    for mt in q.take(_words(r"next\s+(\d+)\s+days")):
-        named("next_days", lambda n=int(mt.group(1)): periods.next_days(as_of, n))
-    for mt in q.take(_words(r"(?:last|past)\s+(\d+)\s+days")):
-        named("last_days", lambda n=int(mt.group(1)): periods.last_days(as_of, n))
+    for direction, key, build in [
+        ("next", "next_days", periods.next_days),
+        ("(?:last|past)", "last_days", periods.last_days),
+    ]:
+        for mt in q.take(_words(rf"{direction}\s+{_N}\s+(days?|weeks?)")):
+            n = _num(mt.group(1)) * (7 if mt.group(2).startswith("week") else 1)
+            named(key, lambda n=n, build=build: build(as_of, n))
 
     for mt in q.take(_words(rf"q([1-4])(?:\s+{_YEAR})?")):
         qn, y = int(mt.group(1)), int(mt.group(2)) if mt.group(2) else None
@@ -323,7 +375,7 @@ def _periods(q: _Question, as_of: pd.Timestamp) -> tuple[list[tuple[str, Period]
         y = int(mt.group(1))
         named("year", lambda y=y: periods.year(as_of, y), y)
 
-    return found, state["forecast"], state["out_of_range"]
+    return found, state["forecast"], state["out_of_range"], unsupported
 
 
 def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
@@ -332,7 +384,10 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
 
     # (1) full client names, longest first; (2) broker full names. Both removed from text.
     _match_names(q, found, "client_name", {c.lower(): c for c in vocab.clients}, remove=True)
-    _match_names(q, found, "broker", {b.lower(): b for b in vocab.brokers}, remove=True)
+    for broker in sorted(vocab.brokers, key=len, reverse=True):
+        suffix = _NOT_DIRECT_WRITTEN if broker == "Direct" else ""
+        if q.take(_words(_phrase(broker) + suffix), remove=True):
+            found.add("broker", broker)
 
     # (3) underwriters by surname (or "A. Gupta").
     for uw in vocab.underwriters:
@@ -341,14 +396,21 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         if q.take(_words(prefix + re.escape(surname.lower()))):
             found.add("underwriter", uw)
 
-    # (4) comparison phrases, removed.
-    compare_last_year = bool(q.take(_COMPARISON, remove=True))
+    # (4) comparison phrases, removed. "vs <year>" compares only against last year.
+    compare_last_year = False
+    period_conflicts: list[str] = []
+    for mt in q.take(_COMPARISON, remove=True):
+        if mt.group(1) and int(mt.group(1)) != as_of.year - 1:
+            period_conflicts.append(mt.group())
+        else:
+            compare_last_year = True
 
     # Partial client names: only when no full name matched.
-    candidates = [] if "client_name" in found.values else _client_candidates(q, vocab.clients)
+    candidates = [] if "client_name" in found.values else _client_candidates(q, vocab)
 
-    # (5) regions, countries, lines of business, business type.
-    if q.take(_US_CASE_SENSITIVE, case_sensitive=True):
+    # (5) regions, countries, lines of business, business type. An all-caps question
+    # can't tell "US" from "us", so the case-sensitive match is skipped there.
+    if not question.isupper() and q.take(_US_CASE_SENSITIVE, case_sensitive=True):
         found.add("region", "US")
     _match_names(q, found, "region", _REGION_SYNONYMS)
     _match_names(q, found, "country", {c.lower(): c for c in vocab.countries})
@@ -361,20 +423,18 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     filters, conflicts = found.resolve()
 
     # (6) periods.
-    named, forecast, out_of_range = _periods(q, as_of)
+    named, forecast, out_of_range, unsupported = _periods(q, as_of)
     period: Period | None = None
     period_key: str | None = None
     distinct = {(p.start, p.end): (k, p) for k, p in named}
-    if out_of_range or forecast:
-        pass
+    if len(distinct) > 1 or period_conflicts:
+        conflicts["period"] = period_conflicts + [p.label for _, p in distinct.values()]
     elif len(distinct) == 1:
         period_key, period = next(iter(distinct.values()))
-    elif len(distinct) > 1:
-        conflicts["period"] = [p.label for _, p in distinct.values()]
 
     # (7) grouping and top N.
+    by = list(dict.fromkeys(_group_field(mt.group(1)) for mt in q.take(_GROUP_BY)))
     source = "".join(q.lower)
-    by = list(dict.fromkeys(_group_field(mt.group(1)) for mt in _GROUP_BY.finditer(source)))
     nouns = [fld for pattern, fld in _GROUP_NOUNS if pattern.search(source)]
     group_by: str | None = None
     for options in (by, nouns):
@@ -387,9 +447,19 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
     if _TREND.search(source):
         if group_by is None and "group_by" not in conflicts:
             group_by = "quarter"
-        if period is None and not (forecast or out_of_range or "period" in conflicts):
+        if period is None:
             period_key = "trend"
             period = periods._make("since Jan 1, 2025", TREND_START, as_of)
+
+    # A time word nobody read means the period would be a guess: report it instead.
+    if unsupported:
+        unparsed_period: str | None = unsupported[0]
+    elif mt := _TIME_WORD.search(source):
+        unparsed_period = q.phrase_around(mt.start())
+    else:
+        unparsed_period = None
+    if forecast or out_of_range or unparsed_period or "period" in conflicts:
+        period, period_key = None, None
 
     top_n: int | None = None
     if mt := _TOP_N.search(source):
@@ -412,4 +482,5 @@ def extract(question: str, vocab: Vocab, as_of: pd.Timestamp) -> Extracted:
         out_of_range=OUT_OF_RANGE if out_of_range else None,
         period_key=period_key,
         conflicts=conflicts,
+        unparsed_period=unparsed_period,
     )

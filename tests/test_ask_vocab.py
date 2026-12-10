@@ -213,3 +213,115 @@ def test_text_is_lowercased_question():
 def test_may_is_only_a_month_with_context():
     assert ex("may I see premium").period is None
     assert ex("premium in May").period == periods.month(AS_OF, 5)
+
+
+# --- fix round 1: no silent periods or filters from unrecognised wordings --------
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "how's premium compared with last year",
+        "how do we compare to last year",
+        "premium vs 2025",
+        "premium against last year",
+        "premium relative to last year",
+        "premium versus LY",
+    ],
+)
+def test_comparison_wordings_compare_not_full_year(q):
+    e = ex(q)
+    assert e.compare_last_year is True
+    assert e.period is None
+    assert e.conflicts == {} and e.unparsed_period is None
+    assert "last year" not in e.text and "2025" not in e.text
+
+
+def test_comparison_with_other_year_is_period_conflict():
+    e = ex("premium this year vs 2024")
+    assert e.compare_last_year is False
+    assert e.period is None
+    assert "period" in e.conflicts
+
+
+@pytest.mark.parametrize(
+    "q, phrase",
+    [
+        ("premium in H1 2026", "h1 2026"),
+        ("first half premium", "first half"),
+        ("how much did we write in the last 6 months", "last 6 months"),
+        ("renewals in the next 6 months", "next 6 months"),
+        ("premium over the past 2 years", "past 2 years"),
+    ],
+)
+def test_unsupported_period_is_unparsed(q, phrase):
+    e = ex(q)
+    assert e.period is None
+    assert e.unparsed_period == phrase
+
+
+def test_leftover_time_word_is_unparsed():
+    e = ex("premium a year ago")
+    assert e.period is None
+    assert e.unparsed_period is not None and "year" in e.unparsed_period
+
+
+@pytest.mark.parametrize(
+    "q, expected",
+    [
+        ("premium past 2 weeks", periods.last_days(AS_OF, 14)),
+        ("premium in the last two weeks", periods.last_days(AS_OF, 14)),
+        ("bound in the past 10 days", periods.last_days(AS_OF, 10)),
+    ],
+)
+def test_last_n_weeks_is_last_days(q, expected):
+    e = ex(q)
+    assert e.period == expected and e.period_key == "last_days"
+    assert e.unparsed_period is None
+
+
+@pytest.mark.parametrize(
+    "q, expected",
+    [
+        ("what renews next week", periods.next_days(AS_OF, 7)),
+        ("renewals in the next 3 weeks", periods.next_days(AS_OF, 21)),
+    ],
+)
+def test_next_week_is_next_days(q, expected):
+    e = ex(q)
+    assert e.period == expected and e.period_key == "next_days"
+    assert e.forecast is False and e.unparsed_period is None
+
+
+@pytest.mark.parametrize("q", ["direct written premium this year", "how much direct premium written in Q3"])
+def test_direct_written_premium_is_not_broker_direct(q):
+    assert "broker" not in ex(q).filters
+
+
+@pytest.mark.parametrize("word, n", [("Cerrado", 6), ("Valle", 6), ("pioneer", 5), ("Bluebonnet", 3)])
+def test_single_word_client_reference_is_candidates(word, n):
+    e = ex(f"how much have we done with {word}")
+    assert e.filters == {}
+    assert len(e.client_candidates) == n
+
+
+def test_by_month_grouping_is_not_unparsed():
+    e = ex("premium by month this year")
+    assert e.group_by == "month" and e.unparsed_period is None
+
+
+def test_all_caps_question_does_not_read_us_as_region():
+    assert ex("WHO'S SENDING US THE MOST BUSINESS").filters == {}
+
+
+def test_eval_cases_extract_cleanly():
+    from ask.eval_cases import CASES
+
+    for case in CASES:
+        e = ex(case.question)
+        if case.expect == "clarify":
+            assert e.client_candidates, case.question
+        else:
+            assert e.client_candidates == [], case.question
+            assert e.conflicts == {}, case.question
+            assert e.unparsed_period is None, case.question
