@@ -269,3 +269,156 @@ def test_why_anywhere_declines(question):
     result = r(question)
     assert isinstance(result, Decline)
     assert result.message == "I can show the numbers, not the reasons behind them."
+
+
+# --- fix round 1: questions that must not become a Read with the wrong metric or filter ---
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "how many quotes did we send",
+        "how many clients do we have",
+        "how many brokers sent us business",
+        "how many did we do with brokers",
+    ],
+)
+def test_how_many_of_something_else_is_unknown(question):
+    assert isinstance(r(question), Unknown)
+
+
+@pytest.mark.parametrize(
+    "question, metric",
+    [
+        ("how many policies did we bind this year", "policies_bound"),
+        ("how many deals have we bound this year", "policies_bound"),
+        ("how many open quotes are there", "pipeline"),
+        ("how many renewals are coming up", "renewals_due"),
+    ],
+)
+def test_how_many_of_a_counted_thing_reads(question, metric):
+    result = r(question)
+    assert isinstance(result, Read)
+    assert result.spec.metric == metric
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "which policies did we lose",
+        "how much premium did we lose to competitors",
+        "which brokers have we lost",
+        "are we losing business in Energy",
+    ],
+)
+def test_lost_business_is_unknown(question):
+    assert isinstance(r(question), Unknown)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "premium per policy",
+        "what's our average premium",
+        "median deal size this year",
+        "what share of premium is Energy",
+        "what percentage of GWP is renewal business",
+        "revenue to premium ratio",
+    ],
+)
+def test_averages_and_ratios_are_unknown(question):
+    assert isinstance(r(question), Unknown)
+
+
+def test_per_group_is_still_a_breakdown():
+    result = r("premium per region this year")
+    assert isinstance(result, Read)
+    assert result.spec.group_by == "region"
+
+
+def test_bind_rate_may_be_a_percentage():
+    result = r("what percentage is our bind rate this year")
+    assert isinstance(result, Read)
+    assert result.spec.metric == "bind_rate"
+
+
+@pytest.mark.parametrize(
+    "question, options",
+    [
+        ("revenue from renewals", ["renewals_due", "revenue"]),
+        ("which policies are expiring this quarter", ["renewals_due", "list_policies"]),
+        ("premium in pipeline", ["pipeline", "premium"]),
+    ],
+)
+def test_two_metrics_clarify(question, options):
+    result = r(question)
+    assert isinstance(result, Clarify)
+    assert result.message == "Which did you mean?"
+    assert result.options == options
+    assert result.field == "metric"
+
+
+@pytest.mark.parametrize(
+    "question, metric",
+    [
+        ("how much revenue this year", "revenue"),  # "how much" is not a second metric
+        ("revenue by clients", "revenue"),
+        ("what's our actual revenue, not the gross number", "revenue"),  # "gross" belongs to "not the gross"
+    ],
+)
+def test_generic_words_do_not_make_a_second_metric(question, metric):
+    result = r(question)
+    assert isinstance(result, Read)
+    assert result.spec.metric == metric
+
+
+NEGATION = "I can't leave a group out yet. Ask about the group you want, or the total."
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "premium excluding Energy",
+        "premium outside LATAM",
+        "premium not in Energy",
+        "premium other than Direct",
+        "revenue without Catastrophe this year",
+        "premium for everything except APAC",
+    ],
+)
+def test_negation_declines(question):
+    result = r(question)
+    assert isinstance(result, Decline)
+    assert result.message == NEGATION
+    assert result.suggestions == []
+
+
+@pytest.mark.parametrize(
+    "question", ["commission paid to brokers", "what commissions did we pay", "brokerage fee by broker"]
+)
+def test_commission_declines(question):
+    result = r(question)
+    assert isinstance(result, Decline)
+    assert result.message == "Commission isn't in this data."
+
+
+@pytest.mark.parametrize(
+    "question", ["how much did we quote this year", "what was quoted last quarter", "quotes by broker"]
+)
+def test_quotes_without_pipeline_wording_are_unknown(question):
+    assert isinstance(r(question), Unknown)
+
+
+@pytest.mark.parametrize(
+    "question, build",
+    [
+        ("renewals in Q4", periods.rest_of_quarter),
+        ("renewals due in October", periods.rest_of_month),
+        ("renewals in 2026", periods.rest_of_year),
+    ],
+)
+def test_renewals_in_current_named_period_look_forward(question, build):
+    result = r(question)
+    assert isinstance(result, Read)
+    assert result.spec.metric == "renewals_due"
+    assert result.spec.period == build(AS_OF)

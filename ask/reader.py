@@ -15,7 +15,7 @@ import pandas as pd
 from ask import periods
 from ask.queries import FIELD_WORDS, Unanswerable, check_plan_filters
 from ask.spec import QuerySpec
-from ask.vocab import Extracted, Vocab, extract
+from ask.vocab import _GROUP_BY, Extracted, Vocab, extract
 
 
 @dataclass
@@ -55,6 +55,11 @@ _DECLINES = [
         "I can't answer that: claims are in a different system, so loss ratio isn't in this data.",
     ),
     (_words(r"profit|margin"), "I can't answer that: this data has premium and Arbol's fee, not costs or profit."),
+    (_words(r"commissions?|brokerage fee"), "Commission isn't in this data."),
+    (
+        _words(r"excluding|exclude|except|outside|not in|other than|apart from|besides|without"),
+        "I can't leave a group out yet. Ask about the group you want, or the total.",
+    ),
 ]
 FORECAST = "I can't answer that: I only report what has already happened."
 WHY = "I can show the numbers, not the reasons behind them."
@@ -65,7 +70,7 @@ WHY_SUGGESTIONS = [
 ]
 UNPARSED_PERIOD = "I can't read that time period — try 'this year', 'last quarter', 'Q3 2025' or 'last 30 days'."
 
-# First match wins. list_policies' first alternative only counts for a single top item.
+# Each row names a metric. Exactly one metric must match; two or more ask which was meant.
 _INTENTS = [
     (_words(r"plan|target|budget"), "plan_vs_actual"),
     (_words(r"bind rate|hit rate|conversion"), "bind_rate"),
@@ -74,14 +79,22 @@ _INTENTS = [
     (_words(r"revenue|not the gross|what we keep|our cut"), "revenue"),
     (_words(r"what closed|what did we bind|which policies|list"), "list_policies"),
     (_words(r"how many"), "policies_bound"),
-    (
-        _words(
-            r"premium|gwp|gross|written|write|how much|where are we|done|business|sent us|clients|brokers|who's sending"
-        ),
-        "premium",
-    ),
+    (_words(r"premium|gwp|gross|written|write"), "premium"),
 ]
+# Words that ask "how much" without naming a metric: premium only when no row above matched.
+_GENERIC_PREMIUM = _words(r"how much|where are we|done|business|sent us|clients|brokers|who's sending")
 _TOP_ONE_ITEM = _words(r"deal|policy|policies")
+# "how many" counts; these metrics' answers include a count, so it defers to them.
+_COUNTED = ("pipeline", "renewals_due")
+# "how many" must be followed, within three words, by something these metrics count.
+_HOW_MANY = re.compile(r"\bhow many\b((?:\W+\w[\w']*){0,3})")
+_COUNT_NOUNS = {"policies", "policy", "deals", "deal", "bound", "business", "open", "quotes", "renewals", "renewal"}
+
+# Questions the metrics would answer with a confidently wrong number: left to the model + the user.
+_LOST = _words(r"lose|lost|losing")
+_AVERAGE = _words(r"average|avg|mean|median|per|ratio|percentage|share")
+_QUOTE = _words(r"quote|quoted|quotes")
+_PIPELINE_WORDING = _words(r"open|pipeline|not yet bound|sitting")
 
 # "Net premium" (after reinsurance/commission) isn't in the data; never read it as revenue.
 _NET_PREMIUM = _words(r"net\s+premiums?")
@@ -95,6 +108,12 @@ _FORWARD = {
     "this_month": periods.rest_of_month,
     "this_quarter": periods.rest_of_quarter,
     "ytd": periods.rest_of_year,
+}
+# Named periods ("Q4", "October", "2026") that contain the as-of date look forward the same way.
+_FORWARD_NAMED = {
+    "month": periods.rest_of_month,
+    "quarter": periods.rest_of_quarter,
+    "year": periods.rest_of_year,
 }
 
 
@@ -128,18 +147,45 @@ def _clarify(e: Extracted) -> Clarify | None:
     return None
 
 
-def _intent(e: Extracted) -> str | None:
+def _metrics(e: Extracted) -> list[str]:
+    """Every metric the question names, in table order."""
+    spans: list[tuple[int, int, str]] = []
     for pattern, metric in _INTENTS:
-        if metric == "list_policies" and e.top_n == 1 and _TOP_ONE_ITEM.search(e.text):
-            return metric
-        if pattern.search(e.text):
-            return metric
-    return None
+        spans += [(*mt.span(), metric) for mt in pattern.finditer(e.text)]
+    if e.top_n == 1:
+        spans += [(*mt.span(), "list_policies") for mt in _TOP_ONE_ITEM.finditer(e.text)]
+    # a match inside another row's longer match belongs to it ("gross" in "not the gross")
+    spans = [(s, t, m) for s, t, m in spans if not any(m2 != m and s2 <= s and t <= t2 for s2, t2, m2 in spans)]
+    found = {m for _, _, m in spans}
+    if found & set(_COUNTED):
+        found.discard("policies_bound")
+    if not found and _GENERIC_PREMIUM.search(e.text):
+        found.add("premium")
+    return [m for _, m in _INTENTS if m in found]
+
+
+def _needs_model(e: Extracted, metrics: list[str]) -> bool:
+    """True for wordings every rule would misread: lost business, averages and ratios,
+    quotes outside the pipeline, and "how many" of something the metrics don't count."""
+    text = e.text
+    if _LOST.search(text):
+        return True
+    if "bind_rate" not in metrics and _AVERAGE.search(_GROUP_BY.sub(" ", text)):
+        return True
+    if _QUOTE.search(text) and not _PIPELINE_WORDING.search(text) and "bind_rate" not in metrics:
+        return True
+    for mt in _HOW_MANY.finditer(text):
+        if not set(re.findall(r"\w[\w']*", mt.group(1))) & _COUNT_NOUNS:
+            return True
+    return False
 
 
 def _period(metric: str, e: Extracted, as_of: pd.Timestamp):
-    if metric == "renewals_due" and e.period_key in _FORWARD:
-        return _FORWARD[e.period_key](as_of)
+    if metric == "renewals_due":
+        if e.period_key in _FORWARD:
+            return _FORWARD[e.period_key](as_of)
+        if e.period_key in _FORWARD_NAMED and e.period.start <= as_of <= e.period.end:
+            return _FORWARD_NAMED[e.period_key](as_of)
     return e.period
 
 
@@ -163,8 +209,13 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
 
     if _NET_PREMIUM.search(e.text):
         return Clarify(NET_PREMIUM, ["premium", "revenue"], "metric")
+    metrics = _metrics(e)
+    if _needs_model(e, metrics):
+        return Unknown(e)
+    if len(metrics) > 1:
+        return Clarify("Which did you mean?", metrics, "metric")
 
-    metric = _intent(e)
+    metric = metrics[0] if metrics else None
     if metric is not None:
         spec = QuerySpec(
             metric,
