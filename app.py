@@ -1,3 +1,4 @@
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -37,10 +38,25 @@ c2.metric("Arbol revenue YTD", usd(rev_ytd), f"{rev_ytd / rev_ly - 1:+.0%} vs LY
 c3.metric("Policies bound YTD", f"{len(bound_ytd):,}")
 c4.metric("Bound last 7 days", usd(bound_wk["premium_usd"].sum()), f"{len(bound_wk)} policies", delta_color="off")
 
-st.subheader("Monthly GWP")
 monthly = m.monthly_gwp(df)
-monthly.index = pd.to_datetime(monthly.index, format="%m").strftime("%b")
-st.line_chart(monthly[[c for c in monthly.columns if c >= as_of.year - 1]])
+monthly = monthly[[c for c in monthly.columns if c >= as_of.year - 1]]
+# Long format with month names in calendar order; st.line_chart would sort text labels alphabetically.
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+long = monthly.reset_index().melt(id_vars="month", var_name="year", value_name="gwp")
+long = long[(long["year"] < as_of.year) | (long["month"] <= as_of.month)]  # no fake $0 for months not yet reached
+long["month"] = long["month"].map(lambda i: MONTHS[i - 1])
+long["year"] = long["year"].astype(str)
+st.altair_chart(
+    alt.Chart(long, title="Monthly GWP")
+    .mark_line(point=True)
+    .encode(
+        x=alt.X("month:N", sort=MONTHS, title=None),
+        y=alt.Y("gwp:Q", title="GWP (USD)", axis=alt.Axis(format="$,.2s")),
+        color=alt.Color("year:N", title=None),
+        tooltip=["year", "month", alt.Tooltip("gwp:Q", format="$,.0f")],
+    ),
+    width="stretch",
+)
 
 left, right = st.columns(2)
 with left:

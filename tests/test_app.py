@@ -164,3 +164,15 @@ def test_source_tables_use_readable_column_names(question):
     if question == "top clients this year":
         assert "written premium (GWP)" in ask_frames[0].columns
         assert ask_frames[0].index.name == "client"
+
+
+def test_monthly_gwp_chart_runs_jan_to_dec():
+    """Months on the Monthly GWP chart are in calendar order, not alphabetical (Apr, Aug, Dec…)."""
+    import json
+
+    at = app()
+    specs = [json.loads(el.proto.spec) for el in at.get("vega_lite_chart")]
+    monthly = [s for s in specs if "Monthly GWP" in json.dumps(s.get("title"))]
+    assert len(monthly) == 1
+    x = monthly[0]["encoding"]["x"]
+    assert x["sort"] == ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
