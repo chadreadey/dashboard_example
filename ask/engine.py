@@ -1,0 +1,127 @@
+"""The one call the Ask box makes: question in, answer / decline / clarifying question / confirm out.
+
+A wrong number is worse than no answer. Rule reads run straight away; a model guess is
+only ever offered back as a spec for the user to confirm, after the same safety rules a
+rule read goes through (renewals look forward, plan only by line of business, nothing
+ambiguous). Only `Unanswerable` from the queries and `ValueError` from building a spec
+are turned into declines; anything else is a bug and raises.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Literal
+
+import pandas as pd
+
+import metrics as m
+from ask import llm, periods
+from ask.queries import FIELD_WORDS, GROUP_WORDS, NAMES, Answer, Unanswerable, check_plan_filters, run
+from ask.reader import Clarify, Decline, Read, Unknown, _period, read
+from ask.spec import QuerySpec
+from ask.vocab import Extracted, Vocab
+
+BLANK = "Type a question about premium, revenue, bind rate, pipeline, plan or renewals."
+UNSUPPORTED = "I can't answer that from this data."
+GENERIC_DECLINE = 'I couldn\'t read that question. Try something like "GWP this year" or "biggest clients in APAC".'
+
+_METRIC_WORDS = {**NAMES, "plan_vs_actual": "GWP vs plan"}
+
+
+@dataclass
+class Session:
+    df: pd.DataFrame
+    as_of: pd.Timestamp
+    vocab: Vocab
+    plan: pd.DataFrame
+    previous: QuerySpec | None = None
+    classify: Callable[[str], str | None] = llm.classify
+
+    @classmethod
+    def load(cls) -> Session:
+        raw = m.load_raw()
+        df = m.clean(raw)
+        return cls(df=df, as_of=m.as_of_date(raw), vocab=Vocab.from_df(df), plan=m.load_plan())
+
+
+@dataclass
+class Response:
+    kind: Literal["answer", "decline", "clarify", "confirm"]
+    message: str
+    spec: QuerySpec | None = None
+    answer: Answer | None = None
+    options: list[str] = field(default_factory=list)
+    field: str | None = None  # for a clarify: what the options are values of ("region", "metric", ...)
+
+
+def _run(spec: QuerySpec, session: Session) -> Response:
+    try:
+        answer = run(spec, session.df, session.as_of, session.plan)
+    except Unanswerable as err:
+        return Response("decline", str(err))
+    session.previous = spec
+    return Response("answer", answer.headline, spec=spec, answer=answer)
+
+
+def _describe(spec: QuerySpec, as_of: pd.Timestamp) -> str:
+    """The whole spec in plain words, so the user sees exactly what they are agreeing to."""
+    period = spec.period or periods.default_for(spec.metric, as_of)
+    parts = [_METRIC_WORDS[spec.metric], period.label if period else "all open quotes"]
+    for key, value in spec.filters.items():
+        word = FIELD_WORDS[key]
+        parts.append(f"{word[0].upper()}{word[1:]}: {value}")
+    if spec.group_by is not None:
+        parts.append(f"by {GROUP_WORDS[spec.group_by]}")
+    if spec.top_n is not None:
+        parts.append(f"top {spec.top_n}")
+    if spec.compare_last_year:
+        parts.append("vs last year")
+    return ", ".join(parts)
+
+
+def _guess(question: str, e: Extracted, session: Session) -> Response:
+    # The reader settles these before Unknown; if one gets here, a guess would hide it.
+    if e.client_candidates or e.conflicts or e.unparsed_period or e.out_of_range or e.forecast:
+        return Response("decline", GENERIC_DECLINE)
+    metric = session.classify(question)
+    if metric is None:
+        return Response("decline", GENERIC_DECLINE)
+    if metric == "unsupported":
+        return Response("decline", UNSUPPORTED)
+    try:
+        spec = QuerySpec(
+            metric,
+            period=_period(metric, e, session.as_of),
+            filters=dict(e.filters),
+            group_by=e.group_by,
+            top_n=e.top_n,
+            compare_last_year=e.compare_last_year,
+        )
+    except ValueError:
+        return Response("decline", GENERIC_DECLINE)
+    if metric == "plan_vs_actual":
+        try:
+            check_plan_filters(spec.filters)
+        except Unanswerable as err:
+            return Response("decline", str(err))
+    return Response("confirm", f"I read this as: {_describe(spec, session.as_of)}. Is that right?", spec=spec)
+
+
+def respond(question: str, session: Session) -> Response:
+    if not question.strip():
+        return Response("decline", BLANK)
+    result = read(question, session.vocab, session.as_of, session.previous)
+    if isinstance(result, Read):
+        return _run(result.spec, session)
+    if isinstance(result, Decline):
+        return Response("decline", result.message, options=list(result.suggestions))
+    if isinstance(result, Clarify):
+        return Response("clarify", result.message, options=list(result.options), field=result.field)
+    if isinstance(result, Unknown):
+        return _guess(question, result.extracted, session)
+    raise TypeError(f"unexpected reader result: {result!r}")
+
+
+def confirm(spec: QuerySpec, session: Session) -> Response:
+    """Run a spec the user confirmed."""
+    return _run(spec, session)
