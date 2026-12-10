@@ -9,14 +9,15 @@ are turned into declines; anything else is a bug and raises.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import dataclasses
+from dataclasses import dataclass
 from typing import Callable, Literal
 
 import pandas as pd
 
 import metrics as m
 from ask import llm, periods
-from ask.queries import FIELD_WORDS, GROUP_WORDS, NAMES, Answer, Unanswerable, check_plan_filters, run
+from ask.queries import FIELD_WORDS, GROUP_WORDS, Answer, Unanswerable, run
 from ask.reader import Clarify, Decline, Read, Unknown, _period, read
 from ask.spec import QuerySpec
 from ask.vocab import Extracted, Vocab
@@ -25,7 +26,30 @@ BLANK = "Type a question about premium, revenue, bind rate, pipeline, plan or re
 UNSUPPORTED = "I can't answer that from this data."
 GENERIC_DECLINE = 'I couldn\'t read that question. Try something like "GWP this year" or "biggest clients in APAC".'
 
-_METRIC_WORDS = {**NAMES, "plan_vs_actual": "GWP vs plan"}
+# Shapes the reader names because no metric answers them: declined, never guessed.
+REASON_DECLINES = {
+    "average": "I can give totals, counts and rankings, but not averages, ratios or shares yet.",
+    "lost": "Lost business isn't tracked in this data.",
+    "lookup": "I can rank brokers, clients or regions, but not look up who handles a particular account. "
+    'Try "top brokers in LATAM".',
+    "count_other": 'I can count policies bound, not clients or brokers. Try "how many policies did we bind '
+    'this year" or "top clients this year".',
+    "quote": 'I can show open quotes (pipeline) or the bind rate. Try "what\'s in pipeline" or "bind rate this year".',
+    "rank_other": 'I can rank by premium or revenue, not by number of deals or quotes, or by bind rate. Try "top '
+    'brokers this year".',
+}
+
+# Say what kind of number it is, so "Total GWP" for an average question is visibly wrong.
+_METRIC_WORDS = {
+    "premium": "Total GWP",
+    "revenue": "Total Arbol revenue",
+    "policies_bound": "Number of policies bound",
+    "list_policies": "List of bound policies",
+    "bind_rate": "Bind rate",
+    "pipeline": "Total open pipeline",
+    "renewals_due": "Total premium of renewals due",
+    "plan_vs_actual": "Total GWP vs plan",
+}
 
 
 @dataclass
@@ -50,7 +74,7 @@ class Response:
     message: str
     spec: QuerySpec | None = None
     answer: Answer | None = None
-    options: list[str] = field(default_factory=list)
+    options: list[str] = dataclasses.field(default_factory=list)
     field: str | None = None  # for a clarify: what the options are values of ("region", "metric", ...)
 
 
@@ -80,6 +104,7 @@ def _describe(spec: QuerySpec, as_of: pd.Timestamp) -> str:
 
 
 def _guess(question: str, e: Extracted, session: Session) -> Response:
+    """Ask the model which metric a "no_intent" question is about; offer that spec to confirm."""
     # The reader settles these before Unknown; if one gets here, a guess would hide it.
     if e.client_candidates or e.conflicts or e.unparsed_period or e.out_of_range or e.forecast:
         return Response("decline", GENERIC_DECLINE)
@@ -99,11 +124,10 @@ def _guess(question: str, e: Extracted, session: Session) -> Response:
         )
     except ValueError:
         return Response("decline", GENERIC_DECLINE)
-    if metric == "plan_vs_actual":
-        try:
-            check_plan_filters(spec.filters)
-        except Unanswerable as err:
-            return Response("decline", str(err))
+    try:  # dry run, result discarded: only offer what can be answered (plan filters, periods)
+        run(spec, session.df, session.as_of, session.plan)
+    except Unanswerable as err:
+        return Response("decline", str(err))
     return Response("confirm", f"I read this as: {_describe(spec, session.as_of)}. Is that right?", spec=spec)
 
 
@@ -118,6 +142,8 @@ def respond(question: str, session: Session) -> Response:
     if isinstance(result, Clarify):
         return Response("clarify", result.message, options=list(result.options), field=result.field)
     if isinstance(result, Unknown):
+        if result.reason != "no_intent":
+            return Response("decline", REASON_DECLINES[result.reason])
         return _guess(question, result.extracted, session)
     raise TypeError(f"unexpected reader result: {result!r}")
 

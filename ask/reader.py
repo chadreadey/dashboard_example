@@ -40,6 +40,10 @@ class Clarify:
 @dataclass
 class Unknown:
     extracted: Extracted
+    # "no_intent": no rule matched, so the model may guess (the user confirms). Any other
+    # reason names a shape no metric answers ("average", "lost", "lookup", "count_other",
+    # "quote", "rank_other"): a guess would be a confidently wrong total.
+    reason: str
 
 
 Result = Read | Decline | Clarify | Unknown
@@ -193,20 +197,20 @@ def _metrics(e: Extracted) -> list[str]:
     return [m for _, m in _INTENTS if m in found]
 
 
-def _needs_model(e: Extracted, metrics: list[str]) -> bool:
-    """True for wordings every rule would misread: lost business, averages and ratios,
+def _unanswerable_shape(e: Extracted, metrics: list[str]) -> str | None:
+    """The reason for wordings every rule would misread: lost business, averages and ratios,
     quotes outside the pipeline, and "how many" of something the metrics don't count."""
     text = e.text
     if _LOST.search(text):
-        return True
+        return "lost"
     if "bind_rate" not in metrics and _AVERAGE.search(_GROUP_BY.sub(" ", text)):
-        return True
+        return "average"
     if _QUOTE.search(text) and not _PIPELINE_WORDING.search(text) and "bind_rate" not in metrics:
-        return True
+        return "quote"
     for mt in _HOW_MANY.finditer(text):
         if not set(re.findall(r"\w[\w']*", mt.group(1))) & _COUNT_NOUNS:
-            return True
-    return False
+            return "count_other"
+    return None
 
 
 def _period(metric: str, e: Extracted, as_of: pd.Timestamp):
@@ -236,15 +240,15 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
     which = _WHICH_FIELD.search(e.text)
     ranking = bool(which and _RANKING.search(e.text))
     if which and not ranking and e.group_by is None:
-        return Unknown(e)  # "which broker handles X": a lookup, not a number
+        return Unknown(e, "lookup")  # "which broker handles X": a lookup, not a number
     if clarify := _clarify(e):
         return clarify
 
     if _NET_PREMIUM.search(e.text):
         return Clarify(NET_PREMIUM, ["premium", "revenue"], "metric")
     metrics = _metrics(e)
-    if _needs_model(e, metrics):
-        return Unknown(e)
+    if shape := _unanswerable_shape(e, metrics):
+        return Unknown(e, shape)
     if len(metrics) > 1:
         return Clarify("Which did you mean?", metrics, "metric")
 
@@ -255,7 +259,7 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
         if metric is None:
             metric = "premium"
         if metric not in _RANKABLE or group_by not in (None, field) or _COUNT_THINGS.search(e.text):
-            return Unknown(e)
+            return Unknown(e, "rank_other")
         group_by, top_n = field, top_n or 1
     if metric is not None:
         spec = QuerySpec(
@@ -274,7 +278,7 @@ def read(question: str, vocab: Vocab, as_of: pd.Timestamp, previous: QuerySpec |
     elif previous is not None:
         spec, followup = _followup(previous, e, as_of), True
     else:
-        return Unknown(e)
+        return Unknown(e, "no_intent")
 
     if spec.metric == "plan_vs_actual":
         try:

@@ -78,7 +78,9 @@ def test_why_without_line_has_no_suggestions():
 
 
 def test_followup_without_previous_is_unknown():
-    assert isinstance(r("ok and just APAC"), Unknown)
+    result = r("ok and just APAC")
+    assert isinstance(result, Unknown)
+    assert result.reason == "no_intent"
 
 
 def test_followup_replaces_region():
@@ -284,7 +286,10 @@ def test_why_anywhere_declines(question):
     ],
 )
 def test_how_many_of_something_else_is_unknown(question):
-    assert isinstance(r(question), Unknown)
+    result = r(question)
+    assert isinstance(result, Unknown)
+    # "quotes" is the quote shape (checked first); the rest count things the metrics don't
+    assert result.reason == ("quote" if "quotes" in question else "count_other")
 
 
 @pytest.mark.parametrize(
@@ -312,7 +317,9 @@ def test_how_many_of_a_counted_thing_reads(question, metric):
     ],
 )
 def test_lost_business_is_unknown(question):
-    assert isinstance(r(question), Unknown)
+    result = r(question)
+    assert isinstance(result, Unknown)
+    assert result.reason == "lost"
 
 
 @pytest.mark.parametrize(
@@ -327,7 +334,9 @@ def test_lost_business_is_unknown(question):
     ],
 )
 def test_averages_and_ratios_are_unknown(question):
-    assert isinstance(r(question), Unknown)
+    result = r(question)
+    assert isinstance(result, Unknown)
+    assert result.reason == "average"
 
 
 def test_per_group_is_still_a_breakdown():
@@ -406,7 +415,9 @@ def test_commission_declines(question):
     "question", ["how much did we quote this year", "what was quoted last quarter", "quotes by broker"]
 )
 def test_quotes_without_pipeline_wording_are_unknown(question):
-    assert isinstance(r(question), Unknown)
+    result = r(question)
+    assert isinstance(result, Unknown)
+    assert result.reason == "quote"
 
 
 @pytest.mark.parametrize(
@@ -469,17 +480,19 @@ def test_which_client_biggest_this_year_keeps_period():
 
 
 @pytest.mark.parametrize(
-    "question",
+    "question, reason",
     [
-        "which broker handles Tidewater",
-        "which region is Energy in",
-        "which broker sent the most deals",  # a count, not premium: not guessed
-        "which client had the biggest deal",  # a policy list, not a ranking of clients
-        "which region has the most open quotes",  # rankings sort by premium; "most quotes" is a count
+        ("which broker handles Tidewater", "lookup"),
+        ("which region is Energy in", "lookup"),
+        ("which broker sent the most deals", "rank_other"),  # a count, not premium: not guessed
+        ("which client had the biggest deal", "rank_other"),  # a policy list, not a ranking of clients
+        ("which region has the most open quotes", "rank_other"),  # rankings sort by premium; "most quotes" counts
     ],
 )
-def test_which_field_without_a_ranking_it_can_answer_is_unknown(question):
-    assert isinstance(r(question), Unknown)
+def test_which_field_without_a_ranking_it_can_answer_is_unknown(question, reason):
+    result = r(question)
+    assert isinstance(result, Unknown)
+    assert result.reason == reason
 
 
 @pytest.mark.parametrize(
