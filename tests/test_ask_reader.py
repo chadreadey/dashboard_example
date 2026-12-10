@@ -200,3 +200,72 @@ def test_followup_keeps_grouping_and_previous_period():
 def test_followup_forecast_still_declines():
     result = r("same thing next month", QuerySpec("premium"))
     assert isinstance(result, Decline)
+
+
+# --- coordinator rulings on the first review ---------------------------------------
+
+NET_PREMIUM = "Net premium isn't in this data. Did you mean written premium or Arbol's revenue?"
+
+
+@pytest.mark.parametrize("question", ["net premium by broker", "what's our net premium this year"])
+def test_net_premium_clarifies(question):
+    result = r(question)
+    assert isinstance(result, Clarify)
+    assert result.message == NET_PREMIUM
+    assert result.options == ["premium", "revenue"]
+    assert result.field == "metric"
+
+
+def test_net_revenue_is_revenue():
+    result = r("what's our net revenue this year")
+    assert isinstance(result, Read)
+    assert result.spec.metric == "revenue"
+
+
+def test_bare_net_is_not_revenue():
+    result = r("how much net this year")
+    assert not (isinstance(result, Read) and result.spec.metric == "revenue")
+
+
+def test_continuation_with_plan_intent_keeps_region_and_declines():
+    previous = r("how much LATAM have we done").spec
+    result = r("and vs plan?", previous)
+    assert isinstance(result, Decline)
+    with pytest.raises(Unanswerable) as err:
+        check_plan_filters({"region": "LATAM"})
+    assert result.message == str(err.value)
+
+
+def test_continuation_with_intent_keeps_filters_and_period():
+    previous = QuerySpec("premium", period=periods.last_quarter(AS_OF), filters={"region": "APAC"}, group_by="broker")
+    result = r("what about the bind rate", previous)
+    assert isinstance(result, Read)
+    assert result.followup
+    assert result.spec.metric == "bind_rate"
+    assert result.spec.filters == {"region": "APAC"}
+    assert result.spec.period == periods.last_quarter(AS_OF)
+    assert result.spec.group_by is None  # the new intent sets grouping
+
+
+def test_continuation_with_intent_takes_its_own_period_and_filter():
+    previous = QuerySpec("premium", period=periods.last_quarter(AS_OF), filters={"region": "APAC"})
+    result = r("and the bind rate in EMEA this year", previous)
+    assert isinstance(result, Read)
+    assert result.spec.metric == "bind_rate"
+    assert result.spec.filters == {"region": "EMEA"}
+    assert result.spec.period == periods.ytd(AS_OF)
+
+
+def test_intent_without_continuation_starts_fresh():
+    previous = QuerySpec("premium", filters={"region": "APAC"})
+    result = r("what's our bind rate this year", previous)
+    assert isinstance(result, Read)
+    assert not result.followup
+    assert result.spec.filters == {}
+
+
+@pytest.mark.parametrize("question", ["and why is energy so far behind?", "so why are we behind"])
+def test_why_anywhere_declines(question):
+    result = r(question)
+    assert isinstance(result, Decline)
+    assert result.message == "I can show the numbers, not the reasons behind them."
