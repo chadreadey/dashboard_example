@@ -176,3 +176,53 @@ def test_real_regions_are_canonical(real):
 def test_real_every_row_has_usd_premium(real):
     _, df = real
     assert df["premium_usd"].notna().all()
+
+
+# --- plan ------------------------------------------------------------------
+
+
+@pytest.fixture
+def plan():
+    return pd.DataFrame(
+        {
+            "month": ["2026-01", "2026-01", "2026-02", "2026-02"],
+            "line_of_business": ["Energy", "Agriculture", "Energy", "Agriculture"],
+            "plan_gwp_usd": [3100.0, 310.0, 2800.0, 280.0],
+        }
+    )
+
+
+def test_plan_whole_months(plan):
+    p = m.plan_gwp("2026-01-01", "2026-02-28", plan)
+    assert p["Energy"] == pytest.approx(5900.0)
+    assert p["Agriculture"] == pytest.approx(590.0)
+
+
+def test_plan_prorates_partial_month_by_day(plan):
+    # Jan in full + 14 of Feb's 28 days.
+    p = m.plan_gwp("2026-01-01", "2026-02-14", plan)
+    assert p["Energy"] == pytest.approx(3100.0 + 1400.0)
+
+
+def test_plan_range_outside_plan_fails(plan):
+    with pytest.raises(ValueError, match="Plan covers"):
+        m.plan_gwp("2025-12-01", "2026-01-31", plan)
+
+
+def test_plan_vs_actual(fx, plan):
+    df = m.clean(_raw(_row(line_of_business="Energy", premium_local=4000.0, bound_date="2026-02-15")))
+    out = m.plan_vs_actual(df, "2026-02-01", "2026-02-28", plan)
+    assert out.loc["Energy", "actual_usd"] == pytest.approx(4000.0)
+    assert out.loc["Energy", "variance_usd"] == pytest.approx(1200.0)
+    assert out.loc["Agriculture", "actual_usd"] == 0.0
+    assert out.loc["Total", "plan_usd"] == pytest.approx(3080.0)
+    assert out.loc["Total", "actual_usd"] == pytest.approx(4000.0)
+
+
+def test_real_plan_matches_policy_data(real):
+    _, df = real
+    plan = m.load_plan()
+    assert sorted(plan["month"].unique()) == [f"2026-{i:02d}" for i in range(1, 13)]
+    assert set(plan["line_of_business"]) == set(df["line_of_business"])
+    assert len(plan) == 12 * 6
+    assert plan["plan_gwp_usd"].sum() == pytest.approx(70_939_000.0)

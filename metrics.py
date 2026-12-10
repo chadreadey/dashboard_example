@@ -33,6 +33,15 @@ def load_fx() -> pd.DataFrame:
     return pd.read_csv(DATA_DIR / "fx_rates.csv")
 
 
+def load_plan() -> pd.DataFrame:
+    """Finance's monthly GWP targets (USD) per line of business, from plan_2026.csv."""
+    plan = pd.read_csv(DATA_DIR / "plan_2026.csv")
+    dupes = plan[plan.duplicated(["month", "line_of_business"], keep=False)]
+    if not dupes.empty:
+        raise ValueError(f"Duplicate plan rows: {dupes[['month', 'line_of_business']].values.tolist()}")
+    return plan
+
+
 def as_of_date(raw: pd.DataFrame | None = None) -> pd.Timestamp:
     raw = load_raw() if raw is None else raw
     return raw["updated_at"].max().normalize()
@@ -120,3 +129,40 @@ def renewals_due(df: pd.DataFrame, as_of, days: int = 90) -> pd.DataFrame:
     b = bound(df)
     end = pd.Timestamp(as_of) + pd.Timedelta(days=days)
     return b[_in_range(b["expiry_date"], as_of, end)].sort_values("expiry_date")
+
+
+def _daily_plan(plan: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Spread each monthly target evenly over the days of its month."""
+    plan = load_plan() if plan is None else plan
+    rows = []
+    for r in plan.itertuples(index=False):
+        days = pd.date_range(pd.Period(r.month, "M").start_time, pd.Period(r.month, "M").end_time.normalize())
+        rows.append(
+            pd.DataFrame({"date": days, "line_of_business": r.line_of_business, "plan_usd": r.plan_gwp_usd / len(days)})
+        )
+    return pd.concat(rows, ignore_index=True)
+
+
+def plan_gwp(start, end, plan: pd.DataFrame | None = None) -> pd.Series:
+    """Planned GWP per line of business for start..end (inclusive).
+
+    Monthly targets are prorated by calendar day, so a range ending Oct 11 counts
+    11/31 of October's target. Raises if the range falls outside the plan's months.
+    """
+    daily = _daily_plan(plan)
+    if pd.Timestamp(start) < daily["date"].min() or pd.Timestamp(end) > daily["date"].max():
+        raise ValueError(f"Plan covers {daily['date'].min():%Y-%m-%d} to {daily['date'].max():%Y-%m-%d} only")
+    d = daily[_in_range(daily["date"], start, end)]
+    return d.groupby("line_of_business")["plan_usd"].sum()
+
+
+def plan_vs_actual(df: pd.DataFrame, start, end, plan: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Actual vs planned GWP per line of business, with a Total row."""
+    out = pd.DataFrame(
+        {"plan_usd": plan_gwp(start, end, plan), "actual_usd": gwp_by(df, "line_of_business", start, end)}
+    ).fillna(0.0)
+    out.loc["Total"] = out.sum()
+    out["variance_usd"] = out["actual_usd"] - out["plan_usd"]
+    out["pct_of_plan"] = out["actual_usd"] / out["plan_usd"]
+    out.index.name = "line_of_business"
+    return out
