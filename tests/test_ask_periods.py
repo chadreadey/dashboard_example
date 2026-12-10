@@ -85,3 +85,12 @@ def test_future_period_raises(fn, args, name):
 
 def test_cross_year_label_shows_both_years():
     assert P.next_days(AS_OF, 90).label == "next 90 days (Oct 12, 2026 – Jan 9, 2027)"
+
+
+def test_rest_of_month_and_quarter():
+    m_ = P.rest_of_month(AS_OF)
+    assert (m_.start, m_.end) == (pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-31"))
+    assert m_.label == "rest of this month (Oct 12 – Oct 31, 2026)"
+    q = P.rest_of_quarter(AS_OF)
+    assert (q.start, q.end) == (pd.Timestamp("2026-10-12"), pd.Timestamp("2026-12-31"))
+    assert q.label == "rest of this quarter (Oct 12 – Dec 31, 2026)"

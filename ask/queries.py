@@ -13,7 +13,7 @@ import pandas as pd
 import metrics as m
 from ask import periods
 from ask.fmt import usd
-from ask.spec import QuerySpec
+from ask.spec import Period, QuerySpec
 
 ROW_COLS = [
     "policy_id",
@@ -141,9 +141,27 @@ def _cols(rows: pd.DataFrame) -> pd.DataFrame:
     return rows[ROW_COLS].sort_values("premium_usd", ascending=False).reset_index(drop=True)
 
 
+def _check_period(metric: str, explicit: Period | None, period: Period | None, as_of: pd.Timestamp) -> None:
+    if period is None:
+        return
+    if period.end < periods.DATA_START:
+        raise Unanswerable("The data starts in January 2024.")
+    if metric == "renewals_due":
+        if period.end <= as_of:
+            raise Unanswerable(
+                f"Renewals look forward from {as_of:%b} {as_of.day}, {as_of.year}. "
+                "Ask about the rest of this month, quarter or year, or the next 90 days."
+            )
+    elif period.start > as_of:
+        raise Unanswerable(
+            f"That period hasn't happened yet \u2014 the data runs to {as_of:%b} {as_of.day}, {as_of.year}."
+        )
+
+
 def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFrame | None = None) -> Answer:
     metric = spec.metric
     period = spec.period or periods.default_for(metric, as_of)
+    _check_period(metric, spec.period, period, as_of)
     if metric == "plan_vs_actual":
         check_plan_filters(spec.filters)
         if period.start.year != 2026 or period.end.year != 2026:
@@ -168,8 +186,7 @@ def run(spec: QuerySpec, df: pd.DataFrame, as_of: pd.Timestamp, plan: pd.DataFra
         rows = m.renewals_due(data, as_of, end=period.end)
         rows = rows[rows["expiry_date"] >= period.start]
     else:  # bind_rate: the decided quotes in the period
-        q = data[data["quote_date"].between(period.start, period.end)]
-        rows = q[q["status"] != "quoted"]
+        rows = m.decided_quotes(data, period.start, period.end)
 
     # ---- plan vs actual
     if metric == "plan_vs_actual":

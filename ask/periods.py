@@ -97,6 +97,14 @@ def rest_of_year(as_of: pd.Timestamp) -> Period:
     return _make("rest of this year", as_of + _DAY, pd.Timestamp(year=as_of.year, month=12, day=31))
 
 
+def rest_of_month(as_of: pd.Timestamp) -> Period:
+    return _make("rest of this month", as_of + _DAY, as_of + pd.offsets.MonthEnd(0))
+
+
+def rest_of_quarter(as_of: pd.Timestamp) -> Period:
+    return _make("rest of this quarter", as_of + _DAY, _quarter_bounds(*_quarter_of(as_of))[1])
+
+
 def next_days(as_of: pd.Timestamp, n: int) -> Period:
     return _make(f"next {n} days", as_of + _DAY, as_of + n * _DAY)
 

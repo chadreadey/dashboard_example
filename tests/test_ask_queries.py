@@ -154,3 +154,29 @@ def test_group_by_month():
 def test_unknown_client_is_zero_not_error():
     a = ask("premium", filters={"client_name": "No Such Client"})
     assert a.value == 0.0 and a.policy_count == 0
+
+
+def test_future_period_is_unanswerable_for_backward_metrics():
+    with pytest.raises(Unanswerable, match="hasn't happened yet .* Oct 11, 2026"):
+        ask("premium", period=periods.rest_of_year(AS_OF))
+    with pytest.raises(Unanswerable, match="hasn't happened yet"):
+        ask("plan_vs_actual", period=periods.rest_of_year(AS_OF))
+
+
+def test_period_before_data_is_unanswerable():
+    p = periods.Period(pd.Timestamp("2023-01-01"), pd.Timestamp("2023-12-31"), "2023")
+    with pytest.raises(Unanswerable, match="data starts in January 2024"):
+        ask("premium", period=p)
+
+
+def test_renewals_in_the_past_are_unanswerable():
+    with pytest.raises(Unanswerable, match="Renewals look forward from Oct 11, 2026"):
+        ask("renewals_due", period=periods.this_month(AS_OF))
+    a = ask("renewals_due", period=periods.rest_of_quarter(AS_OF))
+    assert a.policy_count > 0
+
+
+def test_bind_rate_rows_are_metrics_decided_quotes():
+    a = ask("bind_rate")
+    d = m.decided_quotes(df, "2026-01-01", AS_OF)
+    assert set(a.rows["policy_id"]) == set(d["policy_id"])

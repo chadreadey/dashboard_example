@@ -108,14 +108,19 @@ def monthly_gwp(df: pd.DataFrame) -> pd.DataFrame:
     return b.pivot_table(index="month", columns="year", values="premium_usd", aggfunc="sum").fillna(0.0)
 
 
+def decided_quotes(df: pd.DataFrame, start, end) -> pd.DataFrame:
+    """Quotes with quote_date in range whose latest status is no longer "quoted"."""
+    q = df[_in_range(df["quote_date"], start, end)]
+    return q[q["status"] != "quoted"]
+
+
 def bind_rate(df: pd.DataFrame, start, end) -> float:
     """Share of decided quotes (quote_date in range) whose latest status is bound.
 
     Cancelled policies were bound and then cancelled; like premium, they don't count
     as bound. They stay in the denominator because the quote was decided.
     """
-    q = df[_in_range(df["quote_date"], start, end)]
-    decided = q[q["status"] != "quoted"]
+    decided = decided_quotes(df, start, end)
     if decided.empty:
         return float("nan")
     return float((decided["status"] == "bound").mean())
@@ -141,7 +146,7 @@ def bind_rate_by_quarter(df: pd.DataFrame, start, end) -> pd.DataFrame:
     label = q["quote_date"].dt.to_period("Q").astype(str)
     rows = {}
     for lab, g in q.groupby(label):
-        decided = g[g["status"] != "quoted"]
+        decided = decided_quotes(g, start, end)
         rows[lab] = {
             "bind_rate": float((decided["status"] == "bound").mean()) if len(decided) else float("nan"),
             "decided": len(decided),
