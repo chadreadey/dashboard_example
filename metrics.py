@@ -10,6 +10,20 @@ DATA_DIR = Path(__file__).parent / "data"
 
 DATE_COLS = ["quote_date", "bound_date", "effective_date", "expiry_date", "updated_at"]
 
+# The policy system uses several spellings for the same region. Every label seen in
+# the export must be listed here; an unknown one fails loudly in clean() instead of
+# showing up as an extra bar on the region chart.
+REGION_MAP = {
+    "US": "US",
+    "USA": "US",
+    "LATAM": "LATAM",
+    "LatAm": "LATAM",
+    "Latin America": "LATAM",
+    "APAC": "APAC",
+    "Asia Pacific": "APAC",
+    "EMEA": "EMEA",
+}
+
 
 def load_raw() -> pd.DataFrame:
     return pd.read_csv(DATA_DIR / "policies.csv", parse_dates=DATE_COLS)
@@ -32,9 +46,18 @@ def clean(raw: pd.DataFrame | None = None) -> pd.DataFrame:
 
     df["broker"] = df["broker"].fillna("Direct")
 
+    unknown = set(df["region"].dropna()) - set(REGION_MAP)
+    if unknown:
+        raise ValueError(f"Unmapped region labels: {sorted(unknown)}; add them to REGION_MAP")
+    df["region"] = df["region"].map(REGION_MAP)
+
     fx = load_fx()
     df["fx_month"] = df["bound_date"].fillna(df["quote_date"]).dt.strftime("%Y-%m")
     df = df.merge(fx, how="left", left_on=["fx_month", "currency"], right_on=["month", "currency"])
+    missing = df[df["units_per_usd"].isna()]
+    if not missing.empty:
+        pairs = sorted(set(zip(missing["fx_month"], missing["currency"])))
+        raise ValueError(f"No FX rate for (month, currency): {pairs}")
     df["premium_usd"] = df["premium_local"] / df["units_per_usd"]
     df["arbol_revenue_usd"] = df["premium_usd"] * df["arbol_fee_pct"]
 
@@ -77,11 +100,16 @@ def monthly_gwp(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def bind_rate(df: pd.DataFrame, start, end) -> float:
+    """Share of decided quotes (quote_date in range) whose latest status is bound.
+
+    Cancelled policies were bound and then cancelled; like premium, they don't count
+    as bound. They stay in the denominator because the quote was decided.
+    """
     q = df[_in_range(df["quote_date"], start, end)]
     decided = q[q["status"] != "quoted"]
     if decided.empty:
         return float("nan")
-    return float(decided["status"].isin(["bound", "cancelled"]).mean())
+    return float((decided["status"] == "bound").mean())
 
 
 def open_pipeline(df: pd.DataFrame) -> pd.DataFrame:
